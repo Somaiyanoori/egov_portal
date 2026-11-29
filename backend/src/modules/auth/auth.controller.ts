@@ -25,14 +25,16 @@ export const register = asyncHandler(async (req: Request, res: Response) => {
 export const login = asyncHandler(async (req: Request, res: Response) => {
   const result = await AuthService.login(req.body, getContext(req));
 
-  // Set cookies
+  // Set cookies (for browsers allowing cookies)
   CookieService.setAuthCookies(res, result.accessToken, result.refreshToken);
 
+  // Return both tokens in response body (for Incognito & mobile fallback)
   return ApiResponse.success(
     res,
     {
       user: result.user,
-      accessToken: result.accessToken, // Also return in body for mobile apps
+      accessToken: result.accessToken,
+      refreshToken: result.refreshToken,
     },
     'Login successful',
   );
@@ -42,7 +44,8 @@ export const login = asyncHandler(async (req: Request, res: Response) => {
  * POST /api/v1/auth/refresh
  */
 export const refresh = asyncHandler(async (req: Request, res: Response) => {
-  const refreshToken = req.cookies?.[COOKIE_NAMES.REFRESH_TOKEN] || req.body.refreshToken;
+  // Check cookie FIRST, fallback to request body if third-party cookies are blocked
+  const refreshToken = req.cookies?.[COOKIE_NAMES.REFRESH_TOKEN] || req.body?.refreshToken;
 
   if (!refreshToken) {
     throw new UnauthorizedError('Refresh token required');
@@ -53,9 +56,13 @@ export const refresh = asyncHandler(async (req: Request, res: Response) => {
   // Set new cookies
   CookieService.setAuthCookies(res, tokens.accessToken, tokens.refreshToken);
 
+  // Return new tokens in body
   return ApiResponse.success(
     res,
-    { accessToken: tokens.accessToken },
+    {
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+    },
     'Token refreshed successfully',
   );
 });

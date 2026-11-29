@@ -4,8 +4,8 @@ import { COOKIE_NAMES } from './constants.js';
 
 const baseCookieOptions: CookieOptions = {
   httpOnly: true,
-  secure: isProduction, // Requires HTTPS in production
-  sameSite: isProduction ? 'none' : 'lax', // Required for cross-domain cookies
+  secure: isProduction,
+  sameSite: isProduction ? 'none' : 'lax',
   path: '/',
 };
 
@@ -21,7 +21,7 @@ export class CookieService {
     res.cookie(COOKIE_NAMES.REFRESH_TOKEN, token, {
       ...baseCookieOptions,
       maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
-      path: '/api/v1/auth', // Only sent to auth endpoints
+      path: '/', // Ensure root path availability
     });
   }
 
@@ -32,9 +32,6 @@ export class CookieService {
 
   static clearAuthCookies(res: Response): void {
     res.clearCookie(COOKIE_NAMES.ACCESS_TOKEN, { ...baseCookieOptions });
-    res.clearCookie(COOKIE_NAMES.REFRESH_TOKEN, {
-      ...baseCookieOptions,
-      path: '/api/v1/auth',
-    });
+    res.clearCookie(COOKIE_NAMES.REFRESH_TOKEN, { ...baseCookieOptions });
   }
 }
