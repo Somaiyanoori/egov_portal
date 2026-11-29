@@ -22,12 +22,16 @@ export interface ApiResponse<T = unknown> {
   };
 }
 
-const REFRESH_TOKEN_STORAGE_KEY = "egov_refresh_token";
+export const TOKEN_KEYS = {
+  ACCESS: "egov_access_token",
+  REFRESH: "egov_refresh_token",
+};
 
 class ApiClient {
   private instance: AxiosInstance;
   private isRefreshing = false;
-  private refreshSubscribers: Array<(error?: unknown) => void> = [];
+  private refreshSubscribers: Array<(token?: string, error?: unknown) => void> =
+    [];
 
   constructor() {
     this.instance = axios.create({
@@ -40,10 +44,9 @@ class ApiClient {
   }
 
   private setupInterceptors() {
-    // Request interceptor
+    // 1. Request Interceptor: Attach Bearer Token & Request ID
     this.instance.interceptors.request.use(
       (config: InternalAxiosRequestConfig) => {
-        // Add request ID for tracing
         const requestId =
           typeof crypto !== "undefined" &&
           typeof crypto.randomUUID === "function"
@@ -52,7 +55,15 @@ class ApiClient {
 
         config.headers.set("X-Request-Id", requestId);
 
-        // Do not force Content-Type header if body is FormData
+        // Attach Access Token from localStorage if present
+        if (typeof window !== "undefined") {
+          const accessToken = localStorage.getItem(TOKEN_KEYS.ACCESS);
+          if (accessToken && !config.headers.get("Authorization")) {
+            config.headers.set("Authorization", `Bearer ${accessToken}`);
+          }
+        }
+
+        // Handle FormData vs JSON
         if (config.data instanceof FormData) {
           config.headers.delete("Content-Type");
         } else if (!config.headers.get("Content-Type")) {
@@ -64,14 +75,27 @@ class ApiClient {
       (error) => Promise.reject(error),
     );
 
-    // Response interceptor
+    // 2. Response Interceptor: Capture Tokens & Handle 401 Refresh
     this.instance.interceptors.response.use(
       (response) => {
-        // If login or refresh response returned a refreshToken, cache it for fallback
-        const payload = response.data?.data || response.data;
-        if (payload?.refreshToken && typeof window !== "undefined") {
-          localStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, payload.refreshToken);
+        // Automatically capture tokens returned from login or refresh responses
+        const payload =
+          (
+            response.data as {
+              data?: { accessToken?: string; refreshToken?: string };
+            }
+          )?.data ||
+          (response.data as { accessToken?: string; refreshToken?: string });
+
+        if (payload && typeof window !== "undefined") {
+          if (payload.accessToken) {
+            localStorage.setItem(TOKEN_KEYS.ACCESS, payload.accessToken);
+          }
+          if (payload.refreshToken) {
+            localStorage.setItem(TOKEN_KEYS.REFRESH, payload.refreshToken);
+          }
         }
+
         return response;
       },
       async (error: AxiosError<ApiResponse>) => {
@@ -79,7 +103,6 @@ class ApiClient {
           _retry?: boolean;
         };
 
-        // Handle 401 - attempt token refresh
         if (
           error.response?.status === 401 &&
           originalRequest &&
@@ -88,12 +111,17 @@ class ApiClient {
           !originalRequest.url?.includes("/auth/refresh") &&
           !originalRequest.url?.includes("/auth/register")
         ) {
+          // If a refresh is already in progress, queue this request
           if (this.isRefreshing) {
             return new Promise((resolve, reject) => {
-              this.refreshSubscribers.push((err) => {
+              this.refreshSubscribers.push((newToken, err) => {
                 if (err) {
                   reject(err);
-                } else {
+                } else if (newToken) {
+                  originalRequest.headers.set(
+                    "Authorization",
+                    `Bearer ${newToken}`,
+                  );
                   resolve(this.instance(originalRequest));
                 }
               });
@@ -104,44 +132,59 @@ class ApiClient {
           this.isRefreshing = true;
 
           try {
-            // Retrieve fallback refresh token for cross-domain / incognito environments
-            const fallbackToken =
+            const fallbackRefreshToken =
               typeof window !== "undefined"
-                ? localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)
+                ? localStorage.getItem(TOKEN_KEYS.REFRESH)
                 : null;
 
-            const refreshResponse = await this.instance.post<{
+            // Direct axios call to avoid cyclic interceptors
+            const refreshRes = await axios.post<{
               success?: boolean;
               data?: { accessToken?: string; refreshToken?: string };
               accessToken?: string;
               refreshToken?: string;
             }>(
-              "/auth/refresh",
-              fallbackToken ? { refreshToken: fallbackToken } : {},
+              `${env.API_BASE}/auth/refresh`,
+              fallbackRefreshToken
+                ? { refreshToken: fallbackRefreshToken }
+                : {},
+              { withCredentials: true },
             );
 
-            const newRefreshToken =
-              refreshResponse.data?.data?.refreshToken ||
-              refreshResponse.data?.refreshToken;
+            const responseData = refreshRes.data?.data || refreshRes.data;
+            const newAccessToken = responseData?.accessToken;
+            const newRefreshToken = responseData?.refreshToken;
 
+            if (newAccessToken && typeof window !== "undefined") {
+              localStorage.setItem(TOKEN_KEYS.ACCESS, newAccessToken);
+            }
             if (newRefreshToken && typeof window !== "undefined") {
-              localStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, newRefreshToken);
+              localStorage.setItem(TOKEN_KEYS.REFRESH, newRefreshToken);
             }
 
-            // Retry all queued requests
-            this.refreshSubscribers.forEach((callback) => callback());
+            // Retry all queued requests with the new token
+            this.refreshSubscribers.forEach((callback) =>
+              callback(newAccessToken, null),
+            );
             this.refreshSubscribers = [];
+
+            if (newAccessToken) {
+              originalRequest.headers.set(
+                "Authorization",
+                `Bearer ${newAccessToken}`,
+              );
+            }
 
             return this.instance(originalRequest);
           } catch (refreshError) {
-            // Reject all queued requests
             this.refreshSubscribers.forEach((callback) =>
-              callback(refreshError),
+              callback(undefined, refreshError),
             );
             this.refreshSubscribers = [];
 
             if (typeof window !== "undefined") {
-              localStorage.removeItem(REFRESH_TOKEN_STORAGE_KEY);
+              localStorage.removeItem(TOKEN_KEYS.ACCESS);
+              localStorage.removeItem(TOKEN_KEYS.REFRESH);
               localStorage.removeItem("egov-auth");
 
               if (!window.location.pathname.includes("/login")) {
@@ -212,7 +255,6 @@ class ApiClient {
     return data;
   }
 
-  // Get raw axios instance
   getInstance(): AxiosInstance {
     return this.instance;
   }

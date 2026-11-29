@@ -1,4 +1,4 @@
-import { api } from "@/lib/api";
+import { api, TOKEN_KEYS } from "@/lib/api";
 import type { User } from "@/types";
 
 export interface LoginInput {
@@ -29,22 +29,49 @@ export interface RefreshResponse {
 }
 
 export const authService = {
-  login: (data: LoginInput) => api.post<LoginResponse>("/auth/login", data),
+  login: async (data: LoginInput) => {
+    const res = await api.post<LoginResponse>("/auth/login", data);
+    const payload = res.data;
+
+    if (payload && typeof window !== "undefined") {
+      if (payload.accessToken) {
+        localStorage.setItem(TOKEN_KEYS.ACCESS, payload.accessToken);
+      }
+      if (payload.refreshToken) {
+        localStorage.setItem(TOKEN_KEYS.REFRESH, payload.refreshToken);
+      }
+    }
+
+    return res;
+  },
 
   register: (data: RegisterInput) => api.post<User>("/auth/register", data),
 
-  logout: () => {
-    if (typeof window !== "undefined") {
-      localStorage.removeItem("egov_refresh_token");
+  logout: async () => {
+    try {
+      const refreshToken =
+        typeof window !== "undefined"
+          ? localStorage.getItem(TOKEN_KEYS.REFRESH)
+          : null;
+
+      return await api.post(
+        "/auth/logout",
+        refreshToken ? { refreshToken } : {},
+      );
+    } finally {
+      if (typeof window !== "undefined") {
+        localStorage.removeItem(TOKEN_KEYS.ACCESS);
+        localStorage.removeItem(TOKEN_KEYS.REFRESH);
+        localStorage.removeItem("egov-auth");
+      }
     }
-    return api.post("/auth/logout");
   },
 
   refresh: (refreshToken?: string) => {
     const token =
       refreshToken ||
       (typeof window !== "undefined"
-        ? localStorage.getItem("egov_refresh_token")
+        ? localStorage.getItem(TOKEN_KEYS.REFRESH)
         : null);
 
     return api.post<RefreshResponse>(
@@ -74,10 +101,15 @@ export const authService = {
 
   revokeSession: (id: string) => api.delete(`/auth/sessions/${id}`),
 
-  logoutAll: () => {
-    if (typeof window !== "undefined") {
-      localStorage.removeItem("egov_refresh_token");
+  logoutAll: async () => {
+    try {
+      return await api.post("/auth/logout-all");
+    } finally {
+      if (typeof window !== "undefined") {
+        localStorage.removeItem(TOKEN_KEYS.ACCESS);
+        localStorage.removeItem(TOKEN_KEYS.REFRESH);
+        localStorage.removeItem("egov-auth");
+      }
     }
-    return api.post("/auth/logout-all");
   },
 };

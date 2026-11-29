@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import type { User } from "@/types";
+import { TOKEN_KEYS } from "@/lib/api";
 
 interface AuthState {
   user: User | null;
@@ -26,7 +27,8 @@ export const useAuthStore = create<AuthState>()(
       setLoading: (isLoading) => set({ isLoading }),
       logout: () => {
         if (typeof window !== "undefined") {
-          localStorage.removeItem("egov_refresh_token");
+          localStorage.removeItem(TOKEN_KEYS.ACCESS);
+          localStorage.removeItem(TOKEN_KEYS.REFRESH);
         }
         set({
           user: null,
@@ -41,6 +43,9 @@ export const useAuthStore = create<AuthState>()(
         user: state.user,
         isAuthenticated: state.isAuthenticated,
       }),
+      onRehydrateStorage: () => (state) => {
+        state?.setLoading(false);
+      },
     },
   ),
 );
