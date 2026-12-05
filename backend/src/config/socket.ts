@@ -10,17 +10,12 @@ interface AuthenticatedSocket extends Socket {
   userRole?: string;
 }
 
-/**
- * Simple cookie parser (no external dependency needed)
- */
 function parseCookies(cookieHeader: string): Record<string, string> {
   const cookies: Record<string, string> = {};
   cookieHeader.split(';').forEach((cookie) => {
     const parts = cookie.split('=');
     if (parts.length >= 2) {
-      const name = parts[0].trim();
-      const value = parts.slice(1).join('=').trim();
-      cookies[name] = decodeURIComponent(value);
+      cookies[parts[0].trim()] = decodeURIComponent(parts.slice(1).join('=').trim());
     }
   });
   return cookies;
@@ -28,7 +23,6 @@ function parseCookies(cookieHeader: string): Record<string, string> {
 
 class SocketService {
   private io: SocketServer | null = null;
-  private userSockets: Map<string, Set<string>> = new Map();
 
   initialize(httpServer: HttpServer): void {
     this.io = new SocketServer(httpServer, {
@@ -40,98 +34,65 @@ class SocketService {
       transports: ['websocket', 'polling'],
     });
 
+    // JWT Authentication Middleware for WebSockets
     this.io.use((socket: AuthenticatedSocket, next) => {
       try {
         let token: string | undefined;
 
-        // Try to get token from cookie header
-        const cookieHeader = socket.handshake.headers.cookie;
-        if (cookieHeader) {
-          const cookies = parseCookies(cookieHeader);
+        if (socket.handshake.headers.cookie) {
+          const cookies = parseCookies(socket.handshake.headers.cookie);
           token = cookies[COOKIE_NAMES.ACCESS_TOKEN];
         }
 
-        // Try auth object (for direct token passing)
-        if (!token) {
-          token = socket.handshake.auth?.token;
+        if (!token && socket.handshake.auth?.token) {
+          token = socket.handshake.auth.token;
         }
 
-        // Try Authorization header
-        if (!token) {
-          const authHeader = socket.handshake.headers.authorization;
-          if (authHeader?.startsWith('Bearer ')) {
-            token = authHeader.substring(7);
-          }
+        if (!token && socket.handshake.headers.authorization?.startsWith('Bearer ')) {
+          token = socket.handshake.headers.authorization.substring(7);
         }
 
-        if (!token) {
-          return next(new Error('Authentication required'));
-        }
+        if (!token) return next(new Error('Authentication required'));
 
         const payload = JwtService.verifyAccessToken(token);
         socket.userId = payload.userId;
         socket.userRole = payload.role;
         next();
-      } catch (error) {
-        logger.warn('Socket auth failed:', error);
-        next(new Error('Invalid token'));
+      } catch {
+        next(new Error('Invalid or expired token'));
       }
     });
 
     this.io.on('connection', (socket: AuthenticatedSocket) => {
       const userId = socket.userId!;
-      logger.info(`🔌 User connected: ${userId} (socket: ${socket.id})`);
+      const role = socket.userRole!;
 
-      if (!this.userSockets.has(userId)) this.userSockets.set(userId, new Set());
-      this.userSockets.get(userId)!.add(socket.id);
-
+      // Join native Socket.io rooms
       socket.join(`user:${userId}`);
-      if (socket.userRole) socket.join(`role:${socket.userRole}`);
+      if (role) socket.join(`role:${role}`);
 
-      socket.emit('connected', { message: 'Connected to real-time notifications', userId });
+      logger.info(`🔌 Socket connected: user ${userId} (${socket.id})`);
 
       socket.on('disconnect', (reason) => {
-        logger.info(`🔌 User disconnected: ${userId} (reason: ${reason})`);
-        const sockets = this.userSockets.get(userId);
-        if (sockets) {
-          sockets.delete(socket.id);
-          if (sockets.size === 0) this.userSockets.delete(userId);
-        }
+        logger.info(`🔌 Socket disconnected: user ${userId} (${reason})`);
       });
 
       socket.on('ping', () => socket.emit('pong', { timestamp: Date.now() }));
     });
 
-    logger.info('✅ Socket.io initialized');
+    logger.info('✅ Socket.io initialized with Room Architecture');
   }
 
   emitToUser(userId: string, event: string, data: unknown): void {
-    if (!this.io) return;
-    this.io.to(`user:${userId}`).emit(event, data);
-    logger.debug(`📤 Sent '${event}' to user ${userId}`);
-  }
-
-  emitToUsers(userIds: string[], event: string, data: unknown): void {
-    if (!this.io) return;
-    userIds.forEach((userId) => this.emitToUser(userId, event, data));
+    this.io?.to(`user:${userId}`).emit(event, data);
   }
 
   emitToRole(role: string, event: string, data: unknown): void {
-    if (!this.io) return;
-    this.io.to(`role:${role}`).emit(event, data);
+    this.io?.to(`role:${role}`).emit(event, data);
   }
 
   broadcast(event: string, data: unknown): void {
-    if (!this.io) return;
-    this.io.emit(event, data);
-  }
-
-  getConnectedUsersCount(): number {
-    return this.userSockets.size;
-  }
-
-  isUserOnline(userId: string): boolean {
-    return this.userSockets.has(userId);
+    this.io?.emit(event, data);
   }
 
   getIO(): SocketServer | null {

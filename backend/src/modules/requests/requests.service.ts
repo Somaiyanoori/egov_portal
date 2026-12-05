@@ -22,11 +22,12 @@ import type {
 
 const UPLOAD_DIR = path.resolve(process.cwd(), 'uploads');
 
-if (!fs.existsSync(UPLOAD_DIR)) {
-  fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-}
+// Ensure upload directory exists asynchronously without blocking the event loop
+fs.promises.mkdir(UPLOAD_DIR, { recursive: true }).catch((err) => {
+  logger.error('Failed to create local uploads directory:', err);
+});
 
-const requestInclude = {
+export const requestInclude = {
   citizen: {
     select: { id: true, name: true, email: true, phone: true, nationalId: true },
   },
@@ -37,6 +38,7 @@ const requestInclude = {
       nameFa: true,
       fee: true,
       processingDays: true,
+      departmentId: true,
       department: {
         select: { id: true, name: true, nameFa: true },
       },
@@ -49,7 +51,9 @@ const requestInclude = {
   payment: true,
 } satisfies Prisma.RequestInclude;
 
-async function emitNotification(userId: string, notification: unknown) {
+export type RequestWithRelations = Prisma.RequestGetPayload<{ include: typeof requestInclude }>;
+
+async function emitNotification(userId: string, notification: unknown): Promise<void> {
   try {
     socketService.emitToUser(userId, 'notification:new', notification);
     const unreadCount = await prisma.notification.count({
@@ -57,16 +61,34 @@ async function emitNotification(userId: string, notification: unknown) {
     });
     socketService.emitToUser(userId, 'notification:count', { unreadCount });
   } catch (err) {
-    logger.warn('Failed to emit socket notification:', err);
+    logger.warn(`Failed to emit socket notification to user ${userId}:`, err);
   }
 }
 
 export class RequestsService {
+  /**
+   * Helper to clean up uploaded files if a transaction or process fails
+   */
+  private static async cleanupFiles(
+    docs: Array<{ fileName?: string; publicId?: string | null }>,
+  ): Promise<void> {
+    for (const doc of docs) {
+      if (doc.publicId) {
+        await CloudinaryService.delete(doc.publicId).catch((err) => {
+          logger.warn(`Failed to delete Cloudinary file ${doc.publicId}:`, err);
+        });
+      } else if (doc.fileName) {
+        const diskPath = path.join(UPLOAD_DIR, doc.fileName);
+        await fs.promises.unlink(diskPath).catch(() => {});
+      }
+    }
+  }
+
   static async create(
     citizenId: string,
     data: CreateRequestInput,
-    files: Express.Multer.File[],
-  ): Promise<RequestModel> {
+    files: Express.Multer.File[] = [],
+  ): Promise<RequestWithRelations> {
     const service = await prisma.service.findUnique({
       where: { id: data.serviceId },
       include: { department: true },
@@ -84,6 +106,7 @@ export class RequestsService {
       mimeType: string;
     }> = [];
 
+    // Process file uploads asynchronously
     if (files && files.length > 0) {
       for (const file of files) {
         try {
@@ -96,6 +119,7 @@ export class RequestsService {
               filename: uniqueName,
               resourceType: file.mimetype === 'application/pdf' ? 'raw' : 'auto',
             });
+
             uploadedDocs.push({
               fileName: result.publicId.split('/').pop() || cleanName,
               originalName: file.originalname,
@@ -106,7 +130,8 @@ export class RequestsService {
             });
           } else {
             const diskPath = path.join(UPLOAD_DIR, uniqueName);
-            fs.writeFileSync(diskPath, file.buffer);
+            await fs.promises.writeFile(diskPath, file.buffer);
+
             uploadedDocs.push({
               fileName: uniqueName,
               originalName: file.originalname,
@@ -118,16 +143,8 @@ export class RequestsService {
           }
         } catch (error) {
           logger.error(`Failed to save file ${file.originalname}:`, error);
-          for (const doc of uploadedDocs) {
-            if (!doc.publicId && doc.fileName) {
-              const p = path.join(UPLOAD_DIR, doc.fileName);
-              if (fs.existsSync(p)) fs.unlinkSync(p);
-            }
-            if (doc.publicId) {
-              await CloudinaryService.delete(doc.publicId).catch(() => {});
-            }
-          }
-          throw new BadRequestError(`Failed to upload ${file.originalname}`);
+          await this.cleanupFiles(uploadedDocs);
+          throw new BadRequestError(`Failed to process upload for file: ${file.originalname}`);
         }
       }
     }
@@ -190,9 +207,9 @@ export class RequestsService {
           select: { id: true },
         });
 
-        const recipientIds = [
-          ...new Set([...officers.map((o) => o.id), ...admins.map((a) => a.id)]),
-        ];
+        const recipientIds = Array.from(
+          new Set([...officers.map((o) => o.id), ...admins.map((a) => a.id)]),
+        );
 
         const officerNotifs =
           recipientIds.length > 0
@@ -228,10 +245,13 @@ export class RequestsService {
         return { request: newRequest, citizenNotif, officerNotifs };
       });
 
-      await emitNotification(citizenId, citizenNotif);
-      for (const n of officerNotifs) {
-        await emitNotification(n.userId, n);
-      }
+      // Parallelize socket dispatches post-transaction without blocking the response
+      Promise.allSettled([
+        emitNotification(citizenId, citizenNotif),
+        ...officerNotifs.map((n) => emitNotification(n.userId, n)),
+      ]).catch((err) => {
+        logger.warn('Failed to emit background socket notifications:', err);
+      });
 
       const completeRequest = await prisma.request.findUnique({
         where: { id: request.id },
@@ -240,14 +260,7 @@ export class RequestsService {
 
       return completeRequest!;
     } catch (error) {
-      for (const doc of uploadedDocs) {
-        if (doc.publicId) {
-          await CloudinaryService.delete(doc.publicId).catch(() => {});
-        } else if (doc.fileName) {
-          const p = path.join(UPLOAD_DIR, doc.fileName);
-          if (fs.existsSync(p)) fs.unlinkSync(p);
-        }
-      }
+      await this.cleanupFiles(uploadedDocs);
       throw error;
     }
   }
@@ -255,7 +268,7 @@ export class RequestsService {
   static async list(
     user: { id: string; role: Role; departmentId?: string | null },
     params: ListRequestsInput,
-  ): Promise<{ requests: RequestModel[]; meta: PaginationMeta }> {
+  ): Promise<{ requests: RequestWithRelations[]; meta: PaginationMeta }> {
     const {
       page,
       limit,
@@ -282,11 +295,12 @@ export class RequestsService {
     }
 
     if (search) {
+      const cleanSearch = search.trim();
       where.OR = [
-        { trackingNumber: { contains: search, mode: 'insensitive' } },
-        { citizen: { name: { contains: search, mode: 'insensitive' } } },
-        { citizen: { email: { contains: search, mode: 'insensitive' } } },
-        { service: { name: { contains: search, mode: 'insensitive' } } },
+        { trackingNumber: { contains: cleanSearch, mode: 'insensitive' } },
+        { citizen: { name: { contains: cleanSearch, mode: 'insensitive' } } },
+        { citizen: { email: { contains: cleanSearch, mode: 'insensitive' } } },
+        { service: { name: { contains: cleanSearch, mode: 'insensitive' } } },
       ];
     }
 
@@ -325,7 +339,7 @@ export class RequestsService {
     ]);
 
     return {
-      requests,
+      requests: requests as RequestWithRelations[],
       meta: getPaginationMeta(total, page, limit),
     };
   }
@@ -333,7 +347,7 @@ export class RequestsService {
   static async getById(
     id: string,
     user: { id: string; role: Role; departmentId?: string | null },
-  ): Promise<RequestModel> {
+  ): Promise<RequestWithRelations> {
     const request = await prisma.request.findUnique({
       where: { id },
       include: requestInclude,
@@ -345,20 +359,20 @@ export class RequestsService {
     const isAdmin = user.role === Role.ADMIN;
     const isDepartmentOfficer =
       (user.role === Role.OFFICER || user.role === Role.HEAD) &&
-      (request as any).service.department.id === user.departmentId;
+      request.service?.department?.id === user.departmentId;
 
     if (!isOwner && !isAdmin && !isDepartmentOfficer) {
       throw new ForbiddenError('You do not have permission to view this request');
     }
 
-    return request;
+    return request as RequestWithRelations;
   }
 
   static async process(
     id: string,
     data: ProcessRequestInput,
     processor: { id: string; role: Role; departmentId?: string | null },
-  ): Promise<RequestModel> {
+  ): Promise<RequestWithRelations> {
     const request = await prisma.request.findUnique({
       where: { id },
       include: { service: { include: { department: true } }, citizen: true },
@@ -382,7 +396,7 @@ export class RequestsService {
     const statusEnum = RequestStatus[data.status as keyof typeof RequestStatus];
 
     const { updatedRequest, notif } = await prisma.$transaction(async (tx) => {
-      const updatedRequest = await tx.request.update({
+      const updated = await tx.request.update({
         where: { id },
         data: {
           status: statusEnum,
@@ -404,7 +418,7 @@ export class RequestsService {
         },
         REJECTED: {
           title: 'Request Rejected',
-          message: `Your request for "${request.service.name}" (${request.trackingNumber}) has been rejected. Reason: ${data.rejectionReason}`,
+          message: `Your request for "${request.service.name}" (${request.trackingNumber}) has been rejected. Reason: ${data.rejectionReason || 'No reason provided'}`,
           type: NotificationType.ERROR,
         },
         UNDER_REVIEW: {
@@ -414,7 +428,12 @@ export class RequestsService {
         },
       };
 
-      const msg = statusMessages[data.status];
+      const msg = statusMessages[data.status] || {
+        title: 'Request Updated',
+        message: `Your request status has changed to ${data.status}.`,
+        type: NotificationType.INFO,
+      };
+
       const notif = await tx.notification.create({
         data: {
           userId: request.citizenId,
@@ -436,15 +455,17 @@ export class RequestsService {
         },
       });
 
-      return { updatedRequest, notif };
+      return { updatedRequest: updated, notif };
     });
 
-    await emitNotification(request.citizenId, notif);
+    emitNotification(request.citizenId, notif).catch((err) => {
+      logger.warn(`Failed to emit process notification to citizen ${request.citizenId}:`, err);
+    });
 
-    return updatedRequest;
+    return updatedRequest as RequestWithRelations;
   }
 
-  static async cancel(id: string, userId: string): Promise<RequestModel> {
+  static async cancel(id: string, userId: string): Promise<RequestWithRelations> {
     const request = await prisma.request.findUnique({
       where: { id },
       include: { service: true },
@@ -455,17 +476,17 @@ export class RequestsService {
       throw new ForbiddenError('You can only cancel your own requests');
     }
     if (request.status === RequestStatus.APPROVED || request.status === RequestStatus.REJECTED) {
-      throw new BadRequestError('Cannot cancel a request that has been processed');
+      throw new BadRequestError('Cannot cancel a request that has already been finalized');
     }
 
-    const cancelled = await prisma.$transaction(async (tx) => {
+    const { updated, notif } = await prisma.$transaction(async (tx) => {
       const updated = await tx.request.update({
         where: { id },
         data: { status: RequestStatus.CANCELLED, processedAt: new Date() },
         include: requestInclude,
       });
 
-      await tx.notification.create({
+      const notif = await tx.notification.create({
         data: {
           userId,
           type: NotificationType.INFO,
@@ -484,10 +505,14 @@ export class RequestsService {
         },
       });
 
-      return updated;
+      return { updated, notif };
     });
 
-    return cancelled;
+    emitNotification(userId, notif).catch((err) => {
+      logger.warn(`Failed to emit cancel notification to user ${userId}:`, err);
+    });
+
+    return updated as RequestWithRelations;
   }
 
   static async getMyStats(userId: string) {

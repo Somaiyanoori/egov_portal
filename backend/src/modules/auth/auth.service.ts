@@ -26,6 +26,9 @@ const MAX_LOGIN_ATTEMPTS = 5;
 const LOCKOUT_DURATION_SECONDS = 15 * 60; // 15 minutes
 const LOGIN_ATTEMPTS_WINDOW = 15 * 60; // 15 minutes
 
+// Static dummy hash used to neutralize timing attacks when user does not exist
+const DUMMY_HASH = '$2a$12$e8hZgX8fJkR48rXqF/14zOCsM0b/rU3k9Wj2k7uXq7/lE2K2aF0K2';
+
 interface AuthResult {
   user: Omit<User, 'password' | 'emailVerifyToken' | 'passwordResetToken'>;
   accessToken: string;
@@ -34,22 +37,29 @@ interface AuthResult {
 
 export class AuthService {
   /**
-   * Register a new user
+   * Cryptographically hashes tokens using SHA-256 before database persistence
+   */
+  private static hashToken(token: string): string {
+    return crypto.createHash('sha256').update(token).digest('hex');
+  }
+
+  /**
+   * Register a new citizen user
    */
   static async register(
     data: RegisterInput,
     context: { ipAddress?: string; userAgent?: string },
   ): Promise<{ user: Omit<User, 'password'>; message: string }> {
-    // Check if email already exists
+    const normalizedEmail = data.email.toLowerCase().trim();
+
     const existingUser = await prisma.user.findUnique({
-      where: { email: data.email },
+      where: { email: normalizedEmail },
     });
 
     if (existingUser) {
       throw new ConflictError('An account with this email already exists');
     }
 
-    // Check nationalId if provided
     if (data.nationalId) {
       const existingId = await prisma.user.findUnique({
         where: { nationalId: data.nationalId },
@@ -59,43 +69,43 @@ export class AuthService {
       }
     }
 
-    // Hash password
     const hashedPassword = await PasswordService.hash(data.password);
-
-    // Generate verification token
-    const verifyToken = crypto.randomBytes(32).toString('hex');
+    const rawVerifyToken = crypto.randomBytes(32).toString('hex');
+    const hashedVerifyToken = this.hashToken(rawVerifyToken);
     const verifyTokenExpires = new Date(Date.now() + 24 * 60 * 60 * 1000); // 24 hours
 
-    // Create user
-    const user = await prisma.user.create({
-      data: {
-        name: data.name,
-        email: data.email,
-        password: hashedPassword,
-        role: Role.CITIZEN, // Default role for public registration
-        nationalId: data.nationalId,
-        dateOfBirth: data.dateOfBirth ? new Date(data.dateOfBirth) : undefined,
-        phone: data.phone,
-        emailVerifyToken: verifyToken,
-        emailVerifyExpires: verifyTokenExpires,
-      },
+    const user = await prisma.$transaction(async (tx) => {
+      const newUser = await tx.user.create({
+        data: {
+          name: data.name.trim(),
+          email: normalizedEmail,
+          password: hashedPassword,
+          role: Role.CITIZEN,
+          nationalId: data.nationalId || null,
+          dateOfBirth: data.dateOfBirth ? new Date(data.dateOfBirth) : undefined,
+          phone: data.phone || null,
+          emailVerifyToken: hashedVerifyToken,
+          emailVerifyExpires: verifyTokenExpires,
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          action: 'USER_REGISTERED',
+          entityType: 'User',
+          entityId: newUser.id,
+          userId: newUser.id,
+          ipAddress: context.ipAddress,
+          userAgent: context.userAgent,
+        },
+      });
+
+      return newUser;
     });
 
-    // Audit log
-    await prisma.auditLog.create({
-      data: {
-        action: 'USER_REGISTERED',
-        entityType: 'User',
-        entityId: user.id,
-        userId: user.id,
-        ipAddress: context.ipAddress,
-        userAgent: context.userAgent,
-      },
-    });
-
-    // Send verification email (non-blocking)
+    // Send raw verification token to user's email (non-blocking)
     emailService
-      .sendVerificationEmail(user.email, user.name, verifyToken)
+      .sendVerificationEmail(user.email, user.name, rawVerifyToken)
       .catch((err) => logger.error('Failed to send verification email:', err));
 
     const { password: _, ...userWithoutPassword } = user;
@@ -107,28 +117,35 @@ export class AuthService {
   }
 
   /**
-   * Login user
+   * Authenticate user with brute-force protection and timing-safe checks
    */
   static async login(
     data: LoginInput,
     context: { ipAddress?: string; userAgent?: string },
   ): Promise<AuthResult> {
-    // Check if account is locked
-    const isLocked = await redis.get(LOCKOUT_KEY(data.email));
-    if (isLocked) {
-      const ttl = await redis.ttl(LOCKOUT_KEY(data.email));
-      throw new ForbiddenError(
-        `Account is locked due to too many failed login attempts. Try again in ${Math.ceil(ttl / 60)} minutes.`,
-      );
+    const normalizedEmail = data.email.toLowerCase().trim();
+
+    try {
+      const isLocked = await redis.get(LOCKOUT_KEY(normalizedEmail));
+      if (isLocked) {
+        const ttl = await redis.ttl(LOCKOUT_KEY(normalizedEmail));
+        throw new ForbiddenError(
+          `Account is locked due to too many failed login attempts. Try again in ${Math.max(1, Math.ceil(ttl / 60))} minutes.`,
+        );
+      }
+    } catch (err) {
+      if (err instanceof ForbiddenError) throw err;
+      logger.warn('Redis lockout check failed; bypassing lockout check:', err);
     }
 
-    // Find user
     const user = await prisma.user.findUnique({
-      where: { email: data.email },
+      where: { email: normalizedEmail },
     });
 
     if (!user) {
-      await this.recordFailedAttempt(data.email);
+      // Execute dummy compare to equalize timing and mitigate account enumeration
+      await PasswordService.compare(data.password, DUMMY_HASH).catch(() => {});
+      await this.recordFailedAttempt(normalizedEmail);
       throw new UnauthorizedError('Invalid email or password');
     }
 
@@ -136,52 +153,53 @@ export class AuthService {
       throw new ForbiddenError('Your account has been deactivated. Please contact support.');
     }
 
-    // Verify password
     const isPasswordValid = await PasswordService.compare(data.password, user.password);
 
     if (!isPasswordValid) {
-      await this.recordFailedAttempt(data.email);
+      await this.recordFailedAttempt(normalizedEmail);
       throw new UnauthorizedError('Invalid email or password');
     }
 
-    // Clear failed attempts on successful login
-    await redis.del(LOGIN_ATTEMPTS_KEY(data.email));
-
-    // Update last login
-    await prisma.user.update({
-      where: { id: user.id },
-      data: { lastLoginAt: new Date() },
+    // Reset failed login counter on successful authentication
+    redis.del(LOGIN_ATTEMPTS_KEY(normalizedEmail)).catch((err) => {
+      logger.warn('Failed to reset login attempts in Redis:', err);
     });
 
-    // Generate tokens
     const payload = {
       userId: user.id,
       email: user.email,
       role: user.role,
     };
-    const { accessToken, refreshToken } = JwtService.generateTokenPair(payload);
+    const { accessToken, refreshToken: rawRefreshToken } = JwtService.generateTokenPair(payload);
+    const hashedRefreshToken = this.hashToken(rawRefreshToken);
+    const refreshTokenExpiry = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
 
-    // Store refresh token in database
-    await prisma.refreshToken.create({
-      data: {
-        token: refreshToken,
-        userId: user.id,
-        expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000), // 7 days
-        ipAddress: context.ipAddress,
-        userAgent: context.userAgent,
-      },
-    });
+    await prisma.$transaction(async (tx) => {
+      await tx.user.update({
+        where: { id: user.id },
+        data: { lastLoginAt: new Date() },
+      });
 
-    // Audit log
-    await prisma.auditLog.create({
-      data: {
-        action: 'USER_LOGIN',
-        entityType: 'User',
-        entityId: user.id,
-        userId: user.id,
-        ipAddress: context.ipAddress,
-        userAgent: context.userAgent,
-      },
+      await tx.refreshToken.create({
+        data: {
+          token: hashedRefreshToken,
+          userId: user.id,
+          expiresAt: refreshTokenExpiry,
+          ipAddress: context.ipAddress,
+          userAgent: context.userAgent,
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          action: 'USER_LOGIN',
+          entityType: 'User',
+          entityId: user.id,
+          userId: user.id,
+          ipAddress: context.ipAddress,
+          userAgent: context.userAgent,
+        },
+      });
     });
 
     const { password: _, emailVerifyToken: __, passwordResetToken: ___, ...userSafe } = user;
@@ -189,23 +207,28 @@ export class AuthService {
     return {
       user: userSafe,
       accessToken,
-      refreshToken,
+      refreshToken: rawRefreshToken,
     };
   }
 
   /**
-   * Refresh access token using refresh token (with rotation)
+   * Refresh JWT access token with Automatic Token Rotation and Reuse Detection
    */
   static async refreshToken(
     oldRefreshToken: string,
     context: { ipAddress?: string; userAgent?: string },
   ): Promise<{ accessToken: string; refreshToken: string }> {
-    // Verify token signature
-    const payload = JwtService.verifyRefreshToken(oldRefreshToken);
+    if (!oldRefreshToken) {
+      throw new UnauthorizedError('Refresh token is required');
+    }
 
-    // Find token in database
+    // Validate cryptographic signature
+    JwtService.verifyRefreshToken(oldRefreshToken);
+
+    const hashedOldToken = this.hashToken(oldRefreshToken);
+
     const storedToken = await prisma.refreshToken.findUnique({
-      where: { token: oldRefreshToken },
+      where: { token: hashedOldToken },
       include: { user: true },
     });
 
@@ -213,97 +236,119 @@ export class AuthService {
       throw new UnauthorizedError('Invalid refresh token');
     }
 
-    // Check if token was revoked (potential token reuse attack)
+    // Reuse detection: If an already revoked token is used, invalidate all sessions
     if (storedToken.revokedAt) {
-      // SECURITY: Revoke all user tokens if a revoked token is reused
-      logger.warn(`⚠️  Refresh token reuse detected for user ${storedToken.userId}`);
+      logger.warn(
+        `Refresh token reuse detected for user ${storedToken.userId}. Revoking all sessions.`,
+      );
       await prisma.refreshToken.updateMany({
         where: { userId: storedToken.userId, revokedAt: null },
         data: { revokedAt: new Date() },
       });
       throw new UnauthorizedError(
-        'Refresh token was already used. All sessions have been terminated.',
+        'Compromised session detected. All sessions have been terminated.',
       );
     }
 
-    // Check expiration
     if (storedToken.expiresAt < new Date()) {
+      await prisma.refreshToken.update({
+        where: { id: storedToken.id },
+        data: { revokedAt: new Date() },
+      });
       throw new UnauthorizedError('Refresh token expired');
     }
 
-    // Revoke old token (rotation)
-    await prisma.refreshToken.update({
-      where: { id: storedToken.id },
-      data: { revokedAt: new Date() },
-    });
+    if (!storedToken.user.isActive) {
+      throw new ForbiddenError('Account is inactive');
+    }
 
-    // Generate new token pair
     const newPayload = {
       userId: storedToken.user.id,
       email: storedToken.user.email,
       role: storedToken.user.role,
     };
-    const { accessToken, refreshToken } = JwtService.generateTokenPair(newPayload);
+    const { accessToken, refreshToken: newRawRefreshToken } =
+      JwtService.generateTokenPair(newPayload);
+    const newHashedToken = this.hashToken(newRawRefreshToken);
 
-    // Store new refresh token
-    await prisma.refreshToken.create({
-      data: {
-        token: refreshToken,
-        userId: storedToken.userId,
-        expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
-        ipAddress: context.ipAddress,
-        userAgent: context.userAgent,
-      },
+    await prisma.$transaction(async (tx) => {
+      // Mark previous token revoked
+      await tx.refreshToken.update({
+        where: { id: storedToken.id },
+        data: { revokedAt: new Date() },
+      });
+
+      // Insert new token
+      await tx.refreshToken.create({
+        data: {
+          token: newHashedToken,
+          userId: storedToken.userId,
+          expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+          ipAddress: context.ipAddress,
+          userAgent: context.userAgent,
+        },
+      });
     });
 
-    return { accessToken, refreshToken };
+    return { accessToken, refreshToken: newRawRefreshToken };
   }
 
   /**
-   * Logout - revoke a specific refresh token
+   * Revoke a single active refresh token
    */
   static async logout(refreshToken: string, userId: string): Promise<void> {
-    await prisma.refreshToken.updateMany({
-      where: { token: refreshToken, userId, revokedAt: null },
-      data: { revokedAt: new Date() },
-    });
+    if (!refreshToken) return;
+    const hashedToken = this.hashToken(refreshToken);
 
-    await prisma.auditLog.create({
-      data: {
-        action: 'USER_LOGOUT',
-        entityType: 'User',
-        entityId: userId,
-        userId,
-      },
+    await prisma.$transaction(async (tx) => {
+      await tx.refreshToken.updateMany({
+        where: { token: hashedToken, userId, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          action: 'USER_LOGOUT',
+          entityType: 'User',
+          entityId: userId,
+          userId,
+        },
+      });
     });
   }
 
   /**
-   * Logout from all devices
+   * Revoke all active sessions for a user across all devices
    */
   static async logoutAll(userId: string): Promise<void> {
-    await prisma.refreshToken.updateMany({
-      where: { userId, revokedAt: null },
-      data: { revokedAt: new Date() },
-    });
+    await prisma.$transaction(async (tx) => {
+      await tx.refreshToken.updateMany({
+        where: { userId, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
 
-    await prisma.auditLog.create({
-      data: {
-        action: 'USER_LOGOUT_ALL',
-        entityType: 'User',
-        entityId: userId,
-        userId,
-      },
+      await tx.auditLog.create({
+        data: {
+          action: 'USER_LOGOUT_ALL',
+          entityType: 'User',
+          entityId: userId,
+          userId,
+        },
+      });
     });
   }
 
   /**
-   * Verify email address
+   * Verify email address using SHA-256 hashed token lookup
    */
   static async verifyEmail(token: string): Promise<{ message: string }> {
+    if (!token) throw new BadRequestError('Verification token is required');
+
+    const hashedToken = this.hashToken(token);
+
     const user = await prisma.user.findFirst({
       where: {
-        emailVerifyToken: token,
+        emailVerifyToken: hashedToken,
         emailVerifyExpires: { gt: new Date() },
       },
     });
@@ -312,16 +357,26 @@ export class AuthService {
       throw new BadRequestError('Invalid or expired verification token');
     }
 
-    await prisma.user.update({
-      where: { id: user.id },
-      data: {
-        isEmailVerified: true,
-        emailVerifyToken: null,
-        emailVerifyExpires: null,
-      },
+    await prisma.$transaction(async (tx) => {
+      await tx.user.update({
+        where: { id: user.id },
+        data: {
+          isEmailVerified: true,
+          emailVerifyToken: null,
+          emailVerifyExpires: null,
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          action: 'EMAIL_VERIFIED',
+          entityType: 'User',
+          entityId: user.id,
+          userId: user.id,
+        },
+      });
     });
 
-    // Send welcome email (non-blocking)
     emailService.sendWelcomeEmail(user.email, user.name).catch((err) => {
       logger.error('Failed to send welcome email:', err);
     });
@@ -330,49 +385,50 @@ export class AuthService {
   }
 
   /**
-   * Resend verification email
+   * Resend email verification link
    */
   static async resendVerification(email: string): Promise<{ message: string }> {
-    const user = await prisma.user.findUnique({ where: { email } });
-
-    // Always return success for security (don't leak email existence)
-    const successMessage = { message: 'If the email exists, a verification link has been sent.' };
+    const normalizedEmail = email.toLowerCase().trim();
+    const user = await prisma.user.findUnique({ where: { email: normalizedEmail } });
+    const genericResponse = { message: 'If the email exists, a verification link has been sent.' };
 
     if (!user || user.isEmailVerified) {
-      return successMessage;
+      return genericResponse;
     }
 
-    const verifyToken = crypto.randomBytes(32).toString('hex');
+    const rawVerifyToken = crypto.randomBytes(32).toString('hex');
+    const hashedVerifyToken = this.hashToken(rawVerifyToken);
     const verifyTokenExpires = new Date(Date.now() + 24 * 60 * 60 * 1000);
 
     await prisma.user.update({
       where: { id: user.id },
       data: {
-        emailVerifyToken: verifyToken,
+        emailVerifyToken: hashedVerifyToken,
         emailVerifyExpires: verifyTokenExpires,
       },
     });
 
-    emailService.sendVerificationEmail(user.email, user.name, verifyToken).catch((err) => {
+    emailService.sendVerificationEmail(user.email, user.name, rawVerifyToken).catch((err) => {
       logger.error('Failed to send verification email:', err);
     });
 
-    return successMessage;
+    return genericResponse;
   }
 
   /**
-   * Request password reset
+   * Request password reset token
    */
   static async forgotPassword(email: string): Promise<{ message: string }> {
-    const user = await prisma.user.findUnique({ where: { email } });
+    const normalizedEmail = email.toLowerCase().trim();
+    const user = await prisma.user.findUnique({ where: { email: normalizedEmail } });
+    const genericResponse = {
+      message: 'If the email exists, a password reset link has been sent.',
+    };
 
-    // Always return success for security
-    const successMessage = { message: 'If the email exists, a password reset link has been sent.' };
-
-    if (!user) return successMessage;
+    if (!user || !user.isActive) return genericResponse;
 
     const resetToken = crypto.randomBytes(32).toString('hex');
-    const hashedToken = crypto.createHash('sha256').update(resetToken).digest('hex');
+    const hashedToken = this.hashToken(resetToken);
     const resetExpires = new Date(Date.now() + 60 * 60 * 1000); // 1 hour
 
     await prisma.user.update({
@@ -383,19 +439,20 @@ export class AuthService {
       },
     });
 
-    // Send reset email (non-blocking)
     emailService.sendPasswordResetEmail(user.email, user.name, resetToken).catch((err) => {
       logger.error('Failed to send password reset email:', err);
     });
 
-    return successMessage;
+    return genericResponse;
   }
 
   /**
-   * Reset password using token
+   * Reset password with valid token and revoke all existing sessions
    */
   static async resetPassword(data: ResetPasswordInput): Promise<{ message: string }> {
-    const hashedToken = crypto.createHash('sha256').update(data.token).digest('hex');
+    if (!data.token) throw new BadRequestError('Reset token is required');
+
+    const hashedToken = this.hashToken(data.token);
 
     const user = await prisma.user.findFirst({
       where: {
@@ -410,35 +467,36 @@ export class AuthService {
 
     const hashedPassword = await PasswordService.hash(data.password);
 
-    await prisma.user.update({
-      where: { id: user.id },
-      data: {
-        password: hashedPassword,
-        passwordResetToken: null,
-        passwordResetExpires: null,
-      },
-    });
+    await prisma.$transaction(async (tx) => {
+      await tx.user.update({
+        where: { id: user.id },
+        data: {
+          password: hashedPassword,
+          passwordResetToken: null,
+          passwordResetExpires: null,
+        },
+      });
 
-    // Revoke all existing tokens (force re-login on all devices)
-    await prisma.refreshToken.updateMany({
-      where: { userId: user.id, revokedAt: null },
-      data: { revokedAt: new Date() },
-    });
+      await tx.refreshToken.updateMany({
+        where: { userId: user.id, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
 
-    await prisma.auditLog.create({
-      data: {
-        action: 'PASSWORD_RESET',
-        entityType: 'User',
-        entityId: user.id,
-        userId: user.id,
-      },
+      await tx.auditLog.create({
+        data: {
+          action: 'PASSWORD_RESET',
+          entityType: 'User',
+          entityId: user.id,
+          userId: user.id,
+        },
+      });
     });
 
     return { message: 'Password reset successfully! Please log in with your new password.' };
   }
 
   /**
-   * Change password (authenticated user)
+   * Change password for authenticated user
    */
   static async changePassword(
     userId: string,
@@ -454,31 +512,32 @@ export class AuthService {
 
     const hashedPassword = await PasswordService.hash(data.newPassword);
 
-    await prisma.user.update({
-      where: { id: userId },
-      data: { password: hashedPassword },
-    });
+    await prisma.$transaction(async (tx) => {
+      await tx.user.update({
+        where: { id: userId },
+        data: { password: hashedPassword },
+      });
 
-    // Revoke all tokens except current
-    await prisma.refreshToken.updateMany({
-      where: { userId, revokedAt: null },
-      data: { revokedAt: new Date() },
-    });
+      await tx.refreshToken.updateMany({
+        where: { userId, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
 
-    await prisma.auditLog.create({
-      data: {
-        action: 'PASSWORD_CHANGED',
-        entityType: 'User',
-        entityId: userId,
-        userId,
-      },
+      await tx.auditLog.create({
+        data: {
+          action: 'PASSWORD_CHANGED',
+          entityType: 'User',
+          entityId: userId,
+          userId,
+        },
+      });
     });
 
     return { message: 'Password changed successfully. Please log in again.' };
   }
 
   /**
-   * Get current user profile
+   * Get user profile
    */
   static async getMe(userId: string): Promise<Omit<User, 'password'>> {
     const user = await prisma.user.findUnique({
@@ -492,12 +551,17 @@ export class AuthService {
 
     if (!user) throw new NotFoundError('User not found');
 
-    const { password: _, ...userWithoutPassword } = user;
+    const {
+      password: _,
+      emailVerifyToken: __,
+      passwordResetToken: ___,
+      ...userWithoutPassword
+    } = user;
     return userWithoutPassword;
   }
 
   /**
-   * Get user's active sessions
+   * Get active sessions
    */
   static async getSessions(userId: string): Promise<
     Array<{
@@ -522,14 +586,14 @@ export class AuthService {
   }
 
   /**
-   * Revoke a specific session
+   * Revoke a single active session by ID
    */
   static async revokeSession(userId: string, sessionId: string): Promise<void> {
     const session = await prisma.refreshToken.findFirst({
-      where: { id: sessionId, userId },
+      where: { id: sessionId, userId, revokedAt: null },
     });
 
-    if (!session) throw new NotFoundError('Session not found');
+    if (!session) throw new NotFoundError('Session not found or already revoked');
 
     await prisma.refreshToken.update({
       where: { id: sessionId },
@@ -538,18 +602,22 @@ export class AuthService {
   }
 
   /**
-   * Record failed login attempt and lock account if needed
+   * Record failed login attempts in Redis and enforce lockout
    */
   private static async recordFailedAttempt(email: string): Promise<void> {
-    const attempts = await redis.incr(LOGIN_ATTEMPTS_KEY(email));
+    try {
+      const attempts = await redis.incr(LOGIN_ATTEMPTS_KEY(email));
 
-    if (attempts === 1) {
-      await redis.expire(LOGIN_ATTEMPTS_KEY(email), LOGIN_ATTEMPTS_WINDOW);
-    }
+      if (attempts === 1) {
+        await redis.expire(LOGIN_ATTEMPTS_KEY(email), LOGIN_ATTEMPTS_WINDOW);
+      }
 
-    if (attempts >= MAX_LOGIN_ATTEMPTS) {
-      await redis.setex(LOCKOUT_KEY(email), LOCKOUT_DURATION_SECONDS, '1');
-      logger.warn(`🔒 Account locked due to failed login attempts: ${email}`);
+      if (attempts >= MAX_LOGIN_ATTEMPTS) {
+        await redis.setex(LOCKOUT_KEY(email), LOCKOUT_DURATION_SECONDS, '1');
+        logger.warn(`Account locked due to failed login attempts: ${email}`);
+      }
+    } catch (err) {
+      logger.warn('Failed to record login attempt to Redis:', err);
     }
   }
 }
