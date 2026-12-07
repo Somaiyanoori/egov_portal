@@ -6,26 +6,51 @@ import type {
   InternalAxiosRequestConfig,
 } from "axios";
 import { env } from "./env";
+import type { PaginationMeta } from "@/types";
 
 export interface ApiResponse<T = unknown> {
   success: boolean;
   message: string;
   data?: T;
   errors?: unknown;
-  meta?: {
-    page: number;
-    limit: number;
-    total: number;
-    totalPages: number;
-    hasNext: boolean;
-    hasPrev: boolean;
-  };
+  meta?: PaginationMeta;
 }
 
 export const TOKEN_KEYS = {
   ACCESS: "egov_access_token",
   REFRESH: "egov_refresh_token",
-};
+  AUTH_STORAGE: "egov-auth",
+} as const;
+
+export function getAccessToken(): string | null {
+  if (typeof window === "undefined") return null;
+  return localStorage.getItem(TOKEN_KEYS.ACCESS);
+}
+
+export function setAccessToken(token: string): void {
+  if (typeof window !== "undefined") {
+    localStorage.setItem(TOKEN_KEYS.ACCESS, token);
+  }
+}
+
+export function getRefreshToken(): string | null {
+  if (typeof window === "undefined") return null;
+  return localStorage.getItem(TOKEN_KEYS.REFRESH);
+}
+
+export function setRefreshToken(token: string): void {
+  if (typeof window !== "undefined") {
+    localStorage.setItem(TOKEN_KEYS.REFRESH, token);
+  }
+}
+
+export function clearAuthTokens(): void {
+  if (typeof window !== "undefined") {
+    localStorage.removeItem(TOKEN_KEYS.ACCESS);
+    localStorage.removeItem(TOKEN_KEYS.REFRESH);
+    localStorage.removeItem(TOKEN_KEYS.AUTH_STORAGE);
+  }
+}
 
 class ApiClient {
   private instance: AxiosInstance;
@@ -39,7 +64,6 @@ class ApiClient {
       withCredentials: true,
       timeout: 30000,
     });
-
     this.setupInterceptors();
   }
 
@@ -55,15 +79,11 @@ class ApiClient {
 
         config.headers.set("X-Request-Id", requestId);
 
-        // Attach Access Token from localStorage if present
-        if (typeof window !== "undefined") {
-          const accessToken = localStorage.getItem(TOKEN_KEYS.ACCESS);
-          if (accessToken && !config.headers.get("Authorization")) {
-            config.headers.set("Authorization", `Bearer ${accessToken}`);
-          }
+        const accessToken = getAccessToken();
+        if (accessToken && !config.headers.get("Authorization")) {
+          config.headers.set("Authorization", `Bearer ${accessToken}`);
         }
 
-        // Handle FormData vs JSON
         if (config.data instanceof FormData) {
           config.headers.delete("Content-Type");
         } else if (!config.headers.get("Content-Type")) {
@@ -75,24 +95,29 @@ class ApiClient {
       (error) => Promise.reject(error),
     );
 
-    // 2. Response Interceptor: Capture Tokens & Handle 401 Refresh
+    // 2. Response Interceptor: Capture Tokens on Auth Routes & Queue 401 Refresh
     this.instance.interceptors.response.use(
       (response) => {
-        // Automatically capture tokens returned from login or refresh responses
-        const payload =
-          (
-            response.data as {
-              data?: { accessToken?: string; refreshToken?: string };
-            }
-          )?.data ||
-          (response.data as { accessToken?: string; refreshToken?: string });
+        const requestUrl = response.config.url || "";
+        const isAuthRoute =
+          requestUrl.includes("/auth/login") ||
+          requestUrl.includes("/auth/register") ||
+          requestUrl.includes("/auth/refresh");
 
-        if (payload && typeof window !== "undefined") {
-          if (payload.accessToken) {
-            localStorage.setItem(TOKEN_KEYS.ACCESS, payload.accessToken);
+        if (isAuthRoute) {
+          const payload =
+            (
+              response.data as {
+                data?: { accessToken?: string; refreshToken?: string };
+              }
+            )?.data ||
+            (response.data as { accessToken?: string; refreshToken?: string });
+
+          if (payload?.accessToken) {
+            setAccessToken(payload.accessToken);
           }
-          if (payload.refreshToken) {
-            localStorage.setItem(TOKEN_KEYS.REFRESH, payload.refreshToken);
+          if (payload?.refreshToken) {
+            setRefreshToken(payload.refreshToken);
           }
         }
 
@@ -111,7 +136,6 @@ class ApiClient {
           !originalRequest.url?.includes("/auth/refresh") &&
           !originalRequest.url?.includes("/auth/register")
         ) {
-          // If a refresh is already in progress, queue this request
           if (this.isRefreshing) {
             return new Promise((resolve, reject) => {
               this.refreshSubscribers.push((newToken, err) => {
@@ -132,12 +156,8 @@ class ApiClient {
           this.isRefreshing = true;
 
           try {
-            const fallbackRefreshToken =
-              typeof window !== "undefined"
-                ? localStorage.getItem(TOKEN_KEYS.REFRESH)
-                : null;
+            const fallbackRefreshToken = getRefreshToken();
 
-            // Direct axios call to avoid cyclic interceptors
             const refreshRes = await axios.post<{
               success?: boolean;
               data?: { accessToken?: string; refreshToken?: string };
@@ -155,17 +175,14 @@ class ApiClient {
             const newAccessToken = responseData?.accessToken;
             const newRefreshToken = responseData?.refreshToken;
 
-            if (newAccessToken && typeof window !== "undefined") {
-              localStorage.setItem(TOKEN_KEYS.ACCESS, newAccessToken);
+            if (newAccessToken) {
+              setAccessToken(newAccessToken);
             }
-            if (newRefreshToken && typeof window !== "undefined") {
-              localStorage.setItem(TOKEN_KEYS.REFRESH, newRefreshToken);
+            if (newRefreshToken) {
+              setRefreshToken(newRefreshToken);
             }
 
-            // Retry all queued requests with the new token
-            this.refreshSubscribers.forEach((callback) =>
-              callback(newAccessToken, null),
-            );
+            this.refreshSubscribers.forEach((cb) => cb(newAccessToken, null));
             this.refreshSubscribers = [];
 
             if (newAccessToken) {
@@ -177,19 +194,17 @@ class ApiClient {
 
             return this.instance(originalRequest);
           } catch (refreshError) {
-            this.refreshSubscribers.forEach((callback) =>
-              callback(undefined, refreshError),
+            this.refreshSubscribers.forEach((cb) =>
+              cb(undefined, refreshError),
             );
             this.refreshSubscribers = [];
 
-            if (typeof window !== "undefined") {
-              localStorage.removeItem(TOKEN_KEYS.ACCESS);
-              localStorage.removeItem(TOKEN_KEYS.REFRESH);
-              localStorage.removeItem("egov-auth");
-
-              if (!window.location.pathname.includes("/login")) {
-                window.location.href = "/login";
-              }
+            clearAuthTokens();
+            if (
+              typeof window !== "undefined" &&
+              !window.location.pathname.includes("/login")
+            ) {
+              window.location.href = "/login";
             }
 
             return Promise.reject(refreshError);
@@ -203,7 +218,6 @@ class ApiClient {
     );
   }
 
-  // Generic methods
   async get<T>(
     url: string,
     params?: Record<string, unknown>,

@@ -1,13 +1,22 @@
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { persist, createJSONStorage } from "zustand/middleware";
 import type { User } from "@/types";
-import { TOKEN_KEYS } from "@/lib/api";
+import {
+  TOKEN_KEYS,
+  getAccessToken,
+  setAccessToken,
+  setRefreshToken,
+  clearAuthTokens,
+} from "@/lib/api";
 
 interface AuthState {
   user: User | null;
+  token: string | null;
   isAuthenticated: boolean;
   isLoading: boolean;
+  setAuth: (user: User, token: string, refreshToken?: string) => void;
   setUser: (user: User | null) => void;
+  setToken: (token: string | null) => void;
   setLoading: (loading: boolean) => void;
   logout: () => void;
 }
@@ -16,22 +25,50 @@ export const useAuthStore = create<AuthState>()(
   persist(
     (set) => ({
       user: null,
-      isAuthenticated: false,
+      token: typeof window !== "undefined" ? getAccessToken() : null,
+      isAuthenticated:
+        typeof window !== "undefined" ? !!getAccessToken() : false,
       isLoading: true,
-      setUser: (user) =>
-        set({
-          user,
-          isAuthenticated: !!user,
-          isLoading: false,
-        }),
-      setLoading: (isLoading) => set({ isLoading }),
-      logout: () => {
-        if (typeof window !== "undefined") {
-          localStorage.removeItem(TOKEN_KEYS.ACCESS);
-          localStorage.removeItem(TOKEN_KEYS.REFRESH);
+
+      setAuth: (user: User, token: string, refreshToken?: string) => {
+        if (token) {
+          setAccessToken(token);
+        }
+        if (refreshToken) {
+          setRefreshToken(refreshToken);
         }
         set({
+          user,
+          token,
+          isAuthenticated: true,
+          isLoading: false,
+        });
+      },
+
+      setUser: (user: User | null) =>
+        set((state) => ({
+          user,
+          isAuthenticated: !!user && !!state.token,
+          isLoading: false,
+        })),
+
+      setToken: (token: string | null) => {
+        if (token) {
+          setAccessToken(token);
+        }
+        set((state) => ({
+          token,
+          isAuthenticated: !!state.user && !!token,
+        }));
+      },
+
+      setLoading: (isLoading: boolean) => set({ isLoading }),
+
+      logout: () => {
+        clearAuthTokens();
+        set({
           user: null,
+          token: null,
           isAuthenticated: false,
           isLoading: false,
         });
@@ -39,12 +76,21 @@ export const useAuthStore = create<AuthState>()(
     }),
     {
       name: "egov-auth",
+      storage: createJSONStorage(() => localStorage),
       partialize: (state) => ({
         user: state.user,
+        token: state.token,
         isAuthenticated: state.isAuthenticated,
       }),
       onRehydrateStorage: () => (state) => {
-        state?.setLoading(false);
+        if (state) {
+          const storedToken = getAccessToken();
+          if (storedToken && !state.token) {
+            state.token = storedToken;
+          }
+          state.isAuthenticated = !!state.token && !!state.user;
+          state.isLoading = false;
+        }
       },
     },
   ),

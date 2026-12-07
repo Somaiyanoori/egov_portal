@@ -1,4 +1,4 @@
-import { api } from "@/lib/api";
+import { api, type ApiResponse } from "@/lib/api";
 import type { RequestModel, RequestStats, PaginationMeta } from "@/types";
 
 export interface ListRequestsParams {
@@ -16,22 +16,29 @@ export interface ListRequestsParams {
 }
 
 export const requestService = {
-  list: (params?: ListRequestsParams) =>
+  list: (params?: ListRequestsParams): Promise<ApiResponse<RequestModel[]>> =>
     api.get<RequestModel[]>(
       "/requests",
       params as Record<string, unknown> | undefined,
     ),
 
-  getById: (id: string) => api.get<RequestModel>(`/requests/${id}`),
+  getById: (id: string): Promise<ApiResponse<RequestModel>> =>
+    api.get<RequestModel>(`/requests/${id}`),
 
-  create: (data: FormData) => api.post<RequestModel>("/requests", data),
+  create: (data: FormData): Promise<ApiResponse<RequestModel>> =>
+    api.post<RequestModel>("/requests", data),
 
-  process: (id: string, data: { status: string; rejectionReason?: string }) =>
+  process: (
+    id: string,
+    data: { status: string; rejectionReason?: string },
+  ): Promise<ApiResponse<RequestModel>> =>
     api.put<RequestModel>(`/requests/${id}/process`, data),
 
-  cancel: (id: string) => api.put<RequestModel>(`/requests/${id}/cancel`),
+  cancel: (id: string): Promise<ApiResponse<RequestModel>> =>
+    api.put<RequestModel>(`/requests/${id}/cancel`),
 
-  getMyStats: () => api.get<RequestStats>("/requests/my/stats"),
+  getMyStats: (): Promise<ApiResponse<RequestStats>> =>
+    api.get<RequestStats>("/requests/my/stats"),
 };
 
 export type { PaginationMeta };

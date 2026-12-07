@@ -20,10 +20,11 @@ import { SessionsPage } from "@/features/profile/sessions-page";
 import { ProtectedRoute } from "@/routes/protected-route";
 import { AppLayout } from "@/components/layout/app-layout";
 import { SettingsPage } from "@/features/profile/settings-page";
-function App() {
+
+export default function App() {
   return (
     <Routes>
-      {/* Public */}
+      {/* Public Pages */}
       <Route path="/" element={<LandingPage />} />
       <Route path="/login" element={<LoginPage />} />
       <Route path="/register" element={<RegisterPage />} />
@@ -31,7 +32,7 @@ function App() {
       <Route path="/reset-password" element={<ResetPasswordPage />} />
       <Route path="/unauthorized" element={<UnauthorizedPage />} />
 
-      {/* Protected app routes */}
+      {/* Protected App Routes */}
       <Route
         path="/app"
         element={
@@ -96,10 +97,8 @@ function App() {
         <Route path="sessions" element={<SessionsPage />} />
       </Route>
 
-      {/* 404 */}
+      {/* 404 Catch-All */}
       <Route path="*" element={<NotFoundPage />} />
     </Routes>
   );
 }
-
-export default App;

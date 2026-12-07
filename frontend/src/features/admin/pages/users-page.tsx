@@ -1,8 +1,7 @@
-import { useState } from "react";
+import { useState, useMemo, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { Search, Edit2, Trash2, UserPlus } from "lucide-react";
 import { formatDistanceToNow } from "date-fns";
-
 import { PageHeader } from "@/components/shared/page-header";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -27,14 +26,28 @@ export function UsersPage() {
   const [editUser, setEditUser] = useState<User | null>(null);
   const [deleteUser, setDeleteUser] = useState<User | null>(null);
 
-  const debouncedSearch = debounce((v: string) => setSearch(v), 500);
+  const debouncedSearch = useMemo(
+    () =>
+      debounce((v: string) => {
+        setSearch(v);
+        setPage(1);
+      }, 500),
+    [],
+  );
+
+  useEffect(() => {
+    return () => {
+      debouncedSearch.cancel?.();
+    };
+  }, [debouncedSearch]);
+
   const { data, isLoading } = useUsers({
     page,
     limit: 10,
     search: search || undefined,
   });
-  const deleteMutation = useDeleteUser();
 
+  const deleteMutation = useDeleteUser();
   const users = data?.data ?? [];
   const meta = data?.meta;
 
@@ -207,7 +220,7 @@ export function UsersPage() {
               variant="outline"
               size="sm"
               disabled={!meta.hasPrev}
-              onClick={() => setPage(page - 1)}
+              onClick={() => setPage((prev) => Math.max(1, prev - 1))}
             >
               {t("common.previous")}
             </Button>
@@ -218,7 +231,7 @@ export function UsersPage() {
               variant="outline"
               size="sm"
               disabled={!meta.hasNext}
-              onClick={() => setPage(page + 1)}
+              onClick={() => setPage((prev) => prev + 1)}
             >
               {t("common.next")}
             </Button>

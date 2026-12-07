@@ -8,38 +8,65 @@ import {
   type RegisterInput,
 } from "@/services/auth.service";
 import { useAuthStore } from "@/stores/auth-store";
+import { getAccessToken } from "@/lib/api";
 
 export function useCurrentUser() {
-  const { setUser, isAuthenticated } = useAuthStore();
+  const { setUser, token } = useAuthStore();
+  const currentToken = token || getAccessToken();
 
   return useQuery({
     queryKey: ["auth", "me"],
     queryFn: async () => {
       const response = await authService.getMe();
-      setUser(response.data!);
-      return response.data!;
+      const user = (response as any)?.data || response;
+      if (user) {
+        setUser(user);
+      }
+      return user;
     },
-    enabled: isAuthenticated,
+    enabled: !!currentToken,
     retry: false,
+    staleTime: 5 * 60 * 1000,
   });
 }
 
 export function useLogin() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { setUser } = useAuthStore();
+  const { setAuth } = useAuthStore();
   const { t } = useTranslation();
 
   return useMutation({
     mutationFn: (data: LoginInput) => authService.login(data),
-    onSuccess: (response) => {
-      setUser(response.data!.user);
-      queryClient.setQueryData(["auth", "me"], response.data!.user);
-      toast.success(t("auth.loginSuccess"));
-      navigate("/app/dashboard");
+    onSuccess: (response: any) => {
+      const payload = response?.data || response;
+      const user = payload?.user;
+      const token = payload?.accessToken || payload?.token;
+      const refreshToken = payload?.refreshToken;
+
+      if (user && token) {
+        setAuth(user, token, refreshToken);
+        queryClient.setQueryData(["auth", "me"], user);
+        toast.success(
+          t("auth.loginSuccess", { defaultValue: "Logged in successfully!" }),
+        );
+        // Navigates directly to your App.tsx dashboard path:
+        navigate("/app/dashboard", { replace: true });
+      } else {
+        toast.error(
+          t("auth.loginError", {
+            defaultValue: "Invalid login response from server",
+          }),
+        );
+      }
     },
-    onError: () => {
-      toast.error(t("auth.loginError"));
+    onError: (error: any) => {
+      const message =
+        error?.response?.data?.message ||
+        t("auth.loginError", {
+          defaultValue: "Failed to login. Please check your credentials.",
+        });
+      toast.error(message);
     },
   });
 }
@@ -51,11 +78,20 @@ export function useRegister() {
   return useMutation({
     mutationFn: (data: RegisterInput) => authService.register(data),
     onSuccess: () => {
-      toast.success(t("auth.registerSuccess"));
-      navigate("/login");
+      toast.success(
+        t("auth.registerSuccess", {
+          defaultValue: "Registration successful! Please login.",
+        }),
+      );
+      navigate("/login", { replace: true });
     },
     onError: (error: any) => {
-      toast.error(error?.response?.data?.message || "Registration failed");
+      const message =
+        error?.response?.data?.message ||
+        t("auth.registerError", {
+          defaultValue: "Registration failed. Please try again.",
+        });
+      toast.error(message);
     },
   });
 }
@@ -71,8 +107,10 @@ export function useLogout() {
     onSettled: () => {
       logout();
       queryClient.clear();
-      toast.success(t("auth.logoutSuccess"));
-      navigate("/login");
+      toast.success(
+        t("auth.logoutSuccess", { defaultValue: "Logged out successfully" }),
+      );
+      navigate("/login", { replace: true });
     },
   });
 }

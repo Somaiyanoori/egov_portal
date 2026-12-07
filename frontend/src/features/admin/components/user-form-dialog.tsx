@@ -3,7 +3,6 @@ import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import { useTranslation } from "react-i18next";
-
 import {
   Dialog,
   DialogContent,
@@ -31,10 +30,9 @@ import {
 import { localizeName } from "@/lib/i18n-helpers";
 import type { User, Role } from "@/types";
 
-const createSchema = z.object({
-  name: z.string().min(2),
-  email: z.string().email(),
-  password: z.string().min(8),
+const baseSchema = z.object({
+  name: z.string().min(2, "Name must be at least 2 characters"),
+  email: z.string().email("Invalid email address"),
   role: z.enum(["CITIZEN", "OFFICER", "HEAD", "ADMIN"]),
   phone: z.string().optional(),
   nationalId: z.string().optional(),
@@ -42,9 +40,50 @@ const createSchema = z.object({
   jobTitle: z.string().optional(),
 });
 
-const updateSchema = createSchema.extend({
-  password: z.string().min(8).optional().or(z.literal("")),
-});
+const createSchema = baseSchema
+  .extend({
+    password: z.string().min(8, "Password must be at least 8 characters"),
+  })
+  .superRefine((data, ctx) => {
+    if (
+      (data.role === "OFFICER" || data.role === "HEAD") &&
+      !data.departmentId
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["departmentId"],
+        message: "Department is required for this role",
+      });
+    }
+  });
+
+const updateSchema = baseSchema
+  .extend({
+    password: z.string().min(8).optional().or(z.literal("")),
+  })
+  .superRefine((data, ctx) => {
+    if (
+      (data.role === "OFFICER" || data.role === "HEAD") &&
+      !data.departmentId
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["departmentId"],
+        message: "Department is required for this role",
+      });
+    }
+  });
+
+type FormValues = {
+  name: string;
+  email: string;
+  password?: string;
+  role: Role;
+  phone?: string;
+  nationalId?: string;
+  departmentId?: string;
+  jobTitle?: string;
+};
 
 interface UserFormDialogProps {
   open: boolean;
@@ -70,13 +109,13 @@ export function UserFormDialog({
     setValue,
     reset,
     formState: { errors },
-  } = useForm({
+  } = useForm<FormValues>({
     resolver: zodResolver(isEdit ? updateSchema : createSchema),
     defaultValues: {
       name: "",
       email: "",
       password: "",
-      role: "CITIZEN" as Role,
+      role: "CITIZEN",
       phone: "",
       nationalId: "",
       departmentId: "",
@@ -88,35 +127,52 @@ export function UserFormDialog({
   const needsDepartment = role === "OFFICER" || role === "HEAD";
 
   useEffect(() => {
-    if (user) {
-      reset({
-        name: user.name,
-        email: user.email,
-        password: "",
-        role: user.role,
-        phone: user.phone ?? "",
-        nationalId: user.nationalId ?? "",
-        departmentId: user.departmentId ?? "",
-        jobTitle: user.jobTitle ?? "",
-      });
-    } else {
-      reset({
-        name: "",
-        email: "",
-        password: "",
-        role: "CITIZEN",
-        phone: "",
-        nationalId: "",
-        departmentId: "",
-        jobTitle: "",
-      });
+    if (!needsDepartment) {
+      setValue("departmentId", "");
+      setValue("jobTitle", "");
+    }
+  }, [role, needsDepartment, setValue]);
+
+  useEffect(() => {
+    if (open) {
+      if (user) {
+        reset({
+          name: user.name,
+          email: user.email,
+          password: "",
+          role: user.role,
+          phone: user.phone ?? "",
+          nationalId: user.nationalId ?? "",
+          departmentId: user.departmentId ?? "",
+          jobTitle: user.jobTitle ?? "",
+        });
+      } else {
+        reset({
+          name: "",
+          email: "",
+          password: "",
+          role: "CITIZEN",
+          phone: "",
+          nationalId: "",
+          departmentId: "",
+          jobTitle: "",
+        });
+      }
     }
   }, [user, reset, open]);
 
-  const onSubmit = (data: any) => {
+  const onSubmit = (data: FormValues) => {
     const payload = { ...data };
-    if (!payload.password) delete payload.password;
-    if (!payload.departmentId) delete payload.departmentId;
+
+    if (!payload.password) {
+      delete payload.password;
+    }
+    if (!payload.departmentId || !needsDepartment) {
+      delete payload.departmentId;
+    }
+    if (!payload.jobTitle || !needsDepartment) {
+      delete payload.jobTitle;
+    }
 
     if (isEdit && user) {
       updateMutation.mutate(
@@ -124,7 +180,9 @@ export function UserFormDialog({
         { onSuccess: () => onOpenChange(false) },
       );
     } else {
-      createMutation.mutate(payload, { onSuccess: () => onOpenChange(false) });
+      createMutation.mutate(payload as Required<FormValues>, {
+        onSuccess: () => onOpenChange(false),
+      });
     }
   };
 
@@ -143,14 +201,15 @@ export function UserFormDialog({
         </DialogHeader>
 
         <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="space-y-2">
               <Label>
                 {t("auth.fullName")} <span className="text-red-500">*</span>
               </Label>
               <Input error={!!errors.name} {...register("name")} />
-              <FormMessage message={errors.name?.message as string} />
+              <FormMessage message={errors.name?.message} />
             </div>
+
             <div className="space-y-2">
               <Label>
                 {t("auth.email")} <span className="text-red-500">*</span>
@@ -160,7 +219,7 @@ export function UserFormDialog({
                 error={!!errors.email}
                 {...register("email")}
               />
-              <FormMessage message={errors.email?.message as string} />
+              <FormMessage message={errors.email?.message} />
             </div>
           </div>
 
@@ -181,17 +240,20 @@ export function UserFormDialog({
               error={!!errors.password}
               {...register("password")}
             />
-            <FormMessage message={errors.password?.message as string} />
+            <FormMessage message={errors.password?.message} />
           </div>
 
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="space-y-2">
               <Label>{t("auth.phone")}</Label>
               <Input {...register("phone")} />
+              <FormMessage message={errors.phone?.message} />
             </div>
+
             <div className="space-y-2">
               <Label>{t("auth.nationalId")}</Label>
               <Input {...register("nationalId")} />
+              <FormMessage message={errors.nationalId?.message} />
             </div>
           </div>
 
@@ -213,10 +275,11 @@ export function UserFormDialog({
                 <SelectItem value="ADMIN">{t("role.ADMIN")}</SelectItem>
               </SelectContent>
             </Select>
+            <FormMessage message={errors.role?.message} />
           </div>
 
           {needsDepartment && (
-            <>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-2">
                 <Label>
                   {t("users.department")}{" "}
@@ -226,7 +289,7 @@ export function UserFormDialog({
                   value={watch("departmentId") || ""}
                   onValueChange={(v) => setValue("departmentId", v)}
                 >
-                  <SelectTrigger>
+                  <SelectTrigger error={!!errors.departmentId}>
                     <SelectValue placeholder={t("users.selectDepartment")} />
                   </SelectTrigger>
                   <SelectContent>
@@ -237,13 +300,15 @@ export function UserFormDialog({
                     ))}
                   </SelectContent>
                 </Select>
+                <FormMessage message={errors.departmentId?.message} />
               </div>
 
               <div className="space-y-2">
                 <Label>{t("users.jobTitle")}</Label>
                 <Input {...register("jobTitle")} />
+                <FormMessage message={errors.jobTitle?.message} />
               </div>
-            </>
+            </div>
           )}
 
           <DialogFooter>
