@@ -18,6 +18,9 @@ import {
   Phone,
   Hash,
   Paperclip,
+  Copy,
+  Check,
+  ExternalLink,
 } from "lucide-react";
 import { format } from "date-fns";
 
@@ -29,10 +32,10 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { LoadingSpinner } from "@/components/shared/loading-spinner";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import { Badge } from "@/components/ui/badge";
 import { getInitials, formatCurrency } from "@/lib/utils";
 import { localizeName, getDateLocale } from "@/lib/i18n-helpers";
 import { ProcessRequestDialog } from "../components/process-request-dialog";
-import { Badge } from "@/components/ui/badge";
 import { env } from "@/lib/env";
 
 export function RequestDetailPage() {
@@ -42,6 +45,8 @@ export function RequestDetailPage() {
   const { user } = useAuthStore();
   const { data, isLoading } = useRequest(id!);
   const cancelRequest = useCancelRequest();
+
+  const [copied, setCopied] = useState(false);
   const [processAction, setProcessAction] = useState<
     "APPROVED" | "REJECTED" | "UNDER_REVIEW" | null
   >(null);
@@ -52,7 +57,9 @@ export function RequestDetailPage() {
   if (!request) {
     return (
       <div className="text-center py-16">
-        <p>{t("requests.requestNotFound")}</p>
+        <p className="text-[color:var(--muted-foreground)]">
+          {t("requests.requestNotFound")}
+        </p>
       </div>
     );
   }
@@ -68,6 +75,14 @@ export function RequestDetailPage() {
     isCitizenOwner &&
     !["APPROVED", "REJECTED", "CANCELLED"].includes(request.status);
 
+  const handleCopyTracking = () => {
+    if (request.trackingNumber) {
+      navigator.clipboard.writeText(request.trackingNumber);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    }
+  };
+
   const handleCancel = () => {
     if (confirm(t("requests.cancelConfirm"))) {
       cancelRequest.mutate(request.id, {
@@ -76,15 +91,35 @@ export function RequestDetailPage() {
     }
   };
 
+  const getDocumentUrl = (fileUrl: string) => {
+    if (!fileUrl) return "#";
+    if (fileUrl.startsWith("http://") || fileUrl.startsWith("https://")) {
+      return fileUrl;
+    }
+    const apiBase = env.API_URL.replace(/\/api\/?$/, "");
+    const cleanPath = fileUrl.startsWith("/") ? fileUrl : `/${fileUrl}`;
+    return `${apiBase}${cleanPath}`;
+  };
+
   return (
     <div className="max-w-5xl mx-auto space-y-6">
       <PageHeader
         title={t("requests.requestDetails")}
         description={
-          <span className="flex items-center gap-2">
-            <Hash className="h-3 w-3" />
-            <span className="font-mono text-xs">{request.trackingNumber}</span>
-          </span>
+          <button
+            type="button"
+            onClick={handleCopyTracking}
+            className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[color:var(--accent)] hover:bg-[color:var(--accent)]/80 text-xs font-mono transition-colors group cursor-pointer"
+            title={t("common.copy")}
+          >
+            <Hash className="h-3 w-3 text-[color:var(--muted-foreground)]" />
+            <span>{request.trackingNumber}</span>
+            {copied ? (
+              <Check className="h-3 w-3 text-emerald-500" />
+            ) : (
+              <Copy className="h-3 w-3 text-[color:var(--muted-foreground)] opacity-50 group-hover:opacity-100 transition-opacity" />
+            )}
+          </button>
         }
         action={
           <Button asChild variant="outline">
@@ -193,7 +228,7 @@ export function RequestDetailPage() {
           <Card>
             <CardHeader>
               <CardTitle className="text-base flex items-center justify-between">
-                {t("requests.documents")}
+                <span>{t("requests.documents")}</span>
                 <Badge variant="secondary">
                   {request.documents?.length || 0}
                 </Badge>
@@ -204,17 +239,13 @@ export function RequestDetailPage() {
                 <div className="text-center py-6 border-2 border-dashed border-[color:var(--border)] rounded-xl bg-[color:var(--accent)]/30">
                   <Paperclip className="h-6 w-6 text-[color:var(--muted-foreground)] mx-auto mb-2 opacity-50" />
                   <p className="text-sm text-[color:var(--muted-foreground)]">
-                    No documents attached.
+                    {t("requests.noDocuments") || "No documents attached."}
                   </p>
                 </div>
               ) : (
                 <div className="space-y-2">
                   {request.documents.map((doc) => {
-                    // Check if it's a full Cloudinary URL or a local relative path
-                    const url = doc.fileUrl.startsWith("http")
-                      ? doc.fileUrl
-                      : `${env.API_URL}${doc.fileUrl}`;
-
+                    const url = getDocumentUrl(doc.fileUrl);
                     const isImage = doc.mimeType?.startsWith("image/");
 
                     return (
@@ -227,7 +258,7 @@ export function RequestDetailPage() {
                             href={url}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="shrink-0 group relative block h-12 w-12 rounded-lg border border-[color:var(--border)] overflow-hidden"
+                            className="shrink-0 group relative block h-12 w-12 rounded-lg border border-[color:var(--border)] overflow-hidden bg-[color:var(--accent)]"
                           >
                             <img
                               src={url}
@@ -235,7 +266,7 @@ export function RequestDetailPage() {
                               className="h-full w-full object-cover transition-transform group-hover:scale-110"
                             />
                             <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
-                              <Download className="h-4 w-4 text-white" />
+                              <ExternalLink className="h-4 w-4 text-white" />
                             </div>
                           </a>
                         ) : (
@@ -249,7 +280,7 @@ export function RequestDetailPage() {
                           </p>
                           <p className="text-xs text-[color:var(--muted-foreground)] mt-0.5">
                             {(doc.fileSize / 1024).toFixed(1)} KB ·{" "}
-                            {doc.mimeType.split("/")[1]?.toUpperCase() ||
+                            {doc.mimeType?.split("/")[1]?.toUpperCase() ||
                               "FILE"}
                           </p>
                         </div>
@@ -264,7 +295,7 @@ export function RequestDetailPage() {
                             target="_blank"
                             rel="noopener noreferrer"
                           >
-                            <Download className="h-4 w-4" />
+                            <Download className="h-4 w-4 mr-1" />
                             {t("common.view")}
                           </a>
                         </Button>

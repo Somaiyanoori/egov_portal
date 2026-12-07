@@ -22,7 +22,6 @@ import type {
 
 const UPLOAD_DIR = path.resolve(process.cwd(), 'uploads');
 
-// Asynchronously ensure local uploads directory exists
 fs.promises.mkdir(UPLOAD_DIR, { recursive: true }).catch((err) => {
   logger.error('Failed to create local uploads directory:', err);
 });
@@ -65,6 +64,13 @@ async function emitNotification(userId: string, notification: unknown): Promise<
   }
 }
 
+// Generates official tracking number: REQ-2026-XXXXXX
+function generateTrackingNumber(): string {
+  const year = new Date().getFullYear();
+  const randomSuffix = Math.floor(100000 + Math.random() * 900000);
+  return `REQ-${year}-${randomSuffix}`;
+}
+
 export class RequestsService {
   private static async cleanupFiles(
     docs: Array<{ fileName?: string; publicId?: string | null }>,
@@ -105,14 +111,13 @@ export class RequestsService {
       mimeType: string;
     }> = [];
 
-    // Process file uploads with automatic fallback
+    // Process file uploads
     if (files && files.length > 0) {
       for (const file of files) {
         const cleanName = file.originalname.replace(/\s+/g, '_').replace(/[^\w.-]/g, '');
         const uniqueName = `${Date.now()}-${Math.round(Math.random() * 1e9)}-${cleanName}`;
         let uploadSucceeded = false;
 
-        // 1. Attempt Cloudinary upload if configured
         if (isCloudinaryConfigured) {
           try {
             const result = await CloudinaryService.uploadBuffer(file.buffer, {
@@ -131,13 +136,10 @@ export class RequestsService {
             });
             uploadSucceeded = true;
           } catch (cloudError: any) {
-            logger.warn(
-              `Cloudinary upload failed for ${file.originalname}: ${cloudError.message}. Falling back to disk storage.`,
-            );
+            logger.warn(`Cloudinary upload failed: ${cloudError.message}. Defaulting to disk.`);
           }
         }
 
-        // 2. Fallback to local disk storage if Cloudinary not configured or failed
         if (!uploadSucceeded) {
           try {
             const diskPath = path.join(UPLOAD_DIR, uniqueName);
@@ -153,7 +155,6 @@ export class RequestsService {
             });
             uploadSucceeded = true;
           } catch (diskError: any) {
-            logger.error(`Disk write failed for ${file.originalname}:`, diskError);
             await this.cleanupFiles(uploadedDocs);
             throw new BadRequestError(`Failed to save file: ${file.originalname}`);
           }
@@ -161,10 +162,14 @@ export class RequestsService {
       }
     }
 
+    // Format clean tracking number
+    const trackingNumber = generateTrackingNumber();
+
     try {
       const { request, citizenNotif, officerNotifs } = await prisma.$transaction(async (tx) => {
         const newRequest = await tx.request.create({
           data: {
+            trackingNumber,
             citizenId,
             serviceId: data.serviceId,
             notes: data.notes,
@@ -188,7 +193,7 @@ export class RequestsService {
               requestId: newRequest.id,
               amount: fee,
               status: PaymentStatus.SUCCESS,
-              transactionId: `SIM_${Date.now()}_${newRequest.id.slice(-6)}`,
+              transactionId: `PAY-${Date.now()}-${newRequest.id.slice(-4)}`,
               paymentMethod: 'simulated',
               paidAt: new Date(),
             },
@@ -200,7 +205,7 @@ export class RequestsService {
             userId: citizenId,
             type: NotificationType.REQUEST_UPDATE,
             title: 'Request Submitted',
-            message: `Your request for "${service.name}" was submitted. Tracking: ${newRequest.trackingNumber}`,
+            message: `Your request for "${service.name}" was submitted. Tracking: ${trackingNumber}`,
             link: `/app/requests/${newRequest.id}`,
           },
         });
@@ -232,7 +237,7 @@ export class RequestsService {
                       userId: uid,
                       type: NotificationType.INFO,
                       title: 'New Request Received',
-                      message: `New request for "${service.name}" from a citizen. Tracking: ${newRequest.trackingNumber}`,
+                      message: `New request for "${service.name}". Tracking: ${trackingNumber}`,
                       link: `/app/requests/${newRequest.id}`,
                     },
                   }),
@@ -248,7 +253,7 @@ export class RequestsService {
             userId: citizenId,
             newValue: {
               serviceId: data.serviceId,
-              trackingNumber: newRequest.trackingNumber,
+              trackingNumber,
               filesUploaded: uploadedDocs.length,
             },
           },
@@ -257,7 +262,6 @@ export class RequestsService {
         return { request: newRequest, citizenNotif, officerNotifs };
       });
 
-      // Parallelize socket dispatches post-transaction without blocking response
       Promise.allSettled([
         emitNotification(citizenId, citizenNotif),
         ...officerNotifs.map((n) => emitNotification(n.userId, n)),
