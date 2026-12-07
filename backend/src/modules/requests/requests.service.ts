@@ -22,7 +22,7 @@ import type {
 
 const UPLOAD_DIR = path.resolve(process.cwd(), 'uploads');
 
-// Ensure upload directory exists asynchronously without blocking the event loop
+// Asynchronously ensure local uploads directory exists
 fs.promises.mkdir(UPLOAD_DIR, { recursive: true }).catch((err) => {
   logger.error('Failed to create local uploads directory:', err);
 });
@@ -66,9 +66,6 @@ async function emitNotification(userId: string, notification: unknown): Promise<
 }
 
 export class RequestsService {
-  /**
-   * Helper to clean up uploaded files if a transaction or process fails
-   */
   private static async cleanupFiles(
     docs: Array<{ fileName?: string; publicId?: string | null }>,
   ): Promise<void> {
@@ -97,6 +94,8 @@ export class RequestsService {
     if (!service) throw new NotFoundError('Service not found');
     if (!service.isActive) throw new BadRequestError('This service is currently unavailable');
 
+    await fs.promises.mkdir(UPLOAD_DIR, { recursive: true });
+
     const uploadedDocs: Array<{
       fileName: string;
       originalName: string;
@@ -106,14 +105,16 @@ export class RequestsService {
       mimeType: string;
     }> = [];
 
-    // Process file uploads asynchronously
+    // Process file uploads with automatic fallback
     if (files && files.length > 0) {
       for (const file of files) {
-        try {
-          const cleanName = file.originalname.replace(/\s+/g, '_').replace(/[^\w.-]/g, '');
-          const uniqueName = `${Date.now()}-${Math.round(Math.random() * 1e9)}-${cleanName}`;
+        const cleanName = file.originalname.replace(/\s+/g, '_').replace(/[^\w.-]/g, '');
+        const uniqueName = `${Date.now()}-${Math.round(Math.random() * 1e9)}-${cleanName}`;
+        let uploadSucceeded = false;
 
-          if (isCloudinaryConfigured) {
+        // 1. Attempt Cloudinary upload if configured
+        if (isCloudinaryConfigured) {
+          try {
             const result = await CloudinaryService.uploadBuffer(file.buffer, {
               folder: `egov-portal/requests/${citizenId}`,
               filename: uniqueName,
@@ -128,7 +129,17 @@ export class RequestsService {
               fileSize: result.size,
               mimeType: file.mimetype,
             });
-          } else {
+            uploadSucceeded = true;
+          } catch (cloudError: any) {
+            logger.warn(
+              `Cloudinary upload failed for ${file.originalname}: ${cloudError.message}. Falling back to disk storage.`,
+            );
+          }
+        }
+
+        // 2. Fallback to local disk storage if Cloudinary not configured or failed
+        if (!uploadSucceeded) {
+          try {
             const diskPath = path.join(UPLOAD_DIR, uniqueName);
             await fs.promises.writeFile(diskPath, file.buffer);
 
@@ -140,11 +151,12 @@ export class RequestsService {
               fileSize: file.size,
               mimeType: file.mimetype,
             });
+            uploadSucceeded = true;
+          } catch (diskError: any) {
+            logger.error(`Disk write failed for ${file.originalname}:`, diskError);
+            await this.cleanupFiles(uploadedDocs);
+            throw new BadRequestError(`Failed to save file: ${file.originalname}`);
           }
-        } catch (error) {
-          logger.error(`Failed to save file ${file.originalname}:`, error);
-          await this.cleanupFiles(uploadedDocs);
-          throw new BadRequestError(`Failed to process upload for file: ${file.originalname}`);
         }
       }
     }
@@ -245,7 +257,7 @@ export class RequestsService {
         return { request: newRequest, citizenNotif, officerNotifs };
       });
 
-      // Parallelize socket dispatches post-transaction without blocking the response
+      // Parallelize socket dispatches post-transaction without blocking response
       Promise.allSettled([
         emitNotification(citizenId, citizenNotif),
         ...officerNotifs.map((n) => emitNotification(n.userId, n)),

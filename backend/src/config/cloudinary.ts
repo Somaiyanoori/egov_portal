@@ -2,11 +2,14 @@ import { v2 as cloudinary } from 'cloudinary';
 import { env } from './env.js';
 import { logger } from './logger.js';
 
-const isConfigured = !!(
+// Verify Cloudinary has real credentials, not placeholder defaults
+const isConfigured = Boolean(
   env.CLOUDINARY_CLOUD_NAME &&
   env.CLOUDINARY_API_KEY &&
   env.CLOUDINARY_API_SECRET &&
-  env.CLOUDINARY_CLOUD_NAME !== 'your_cloud_name'
+  env.CLOUDINARY_CLOUD_NAME !== 'your_cloud_name' &&
+  env.CLOUDINARY_CLOUD_NAME !== 'your-cloud-name' &&
+  env.CLOUDINARY_API_KEY !== 'your_api_key',
 );
 
 if (isConfigured) {
@@ -16,9 +19,11 @@ if (isConfigured) {
     api_secret: env.CLOUDINARY_API_SECRET,
     secure: true,
   });
-  logger.info('✅ Cloudinary configured');
+  logger.info('✅ Cloudinary configured successfully');
 } else {
-  logger.warn('⚠️  Cloudinary NOT configured. File uploads will use local fallback.');
+  logger.warn(
+    '⚠️  Cloudinary not configured or using placeholders. Uploads will default to local disk storage.',
+  );
 }
 
 export { cloudinary, isConfigured as isCloudinaryConfigured };
@@ -55,7 +60,7 @@ export class CloudinaryService {
         },
         (error, result) => {
           if (error || !result) {
-            return reject(error || new Error('Upload failed'));
+            return reject(error || new Error('Cloudinary returned an empty response'));
           }
           resolve({
             url: result.secure_url,
@@ -72,11 +77,11 @@ export class CloudinaryService {
   }
 
   static async delete(publicId: string, resourceType = 'image'): Promise<void> {
-    if (!isConfigured) return;
+    if (!isConfigured || !publicId) return;
     try {
       await cloudinary.uploader.destroy(publicId, { resource_type: resourceType });
     } catch (error) {
-      logger.error(`Failed to delete from Cloudinary (${publicId}):`, error);
+      logger.error(`Failed to delete asset from Cloudinary (${publicId}):`, error);
     }
   }
 
@@ -85,7 +90,7 @@ export class CloudinaryService {
     try {
       await cloudinary.api.delete_resources(publicIds);
     } catch (error) {
-      logger.error('Failed to delete multiple from Cloudinary:', error);
+      logger.error('Failed to delete multiple assets from Cloudinary:', error);
     }
   }
 }

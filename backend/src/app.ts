@@ -36,24 +36,23 @@ const createApp = (): Application => {
   app.set('trust proxy', 1);
   app.use(requestId);
 
-  // Security Headers
+  // Security Headers: allow cross-origin resource sharing for uploaded static files
   app.use(
     helmet({
       contentSecurityPolicy: isDevelopment ? false : undefined,
       crossOriginEmbedderPolicy: false,
+      crossOriginResourcePolicy: { policy: 'cross-origin' },
     }),
   );
 
-  // Strict & Secure CORS Configuration
+  // Strict CORS Configuration
   const allowedOrigins = env.CORS_ORIGIN.split(',').map((o) => o.trim());
   app.use(
     cors({
       origin: (origin, callback) => {
-        // Allow mobile apps, curl, or postman (no origin)
         if (!origin) return callback(null, true);
 
         const isExplicitlyAllowed = allowedOrigins.includes(origin);
-        // Match only your exact Vercel production/preview subdomains (e.g. egov-portal-*.vercel.app)
         const isLegitVercelDeployment = /^https:\/\/egov-portal(-[a-z0-9]+)?\.vercel\.app$/.test(
           origin,
         );
@@ -75,11 +74,11 @@ const createApp = (): Application => {
   app.use(express.urlencoded({ extended: true, limit: '10mb' }));
   app.use(cookieParser(env.COOKIE_SECRET));
   app.use(compression());
-  app.use(hpp()); // HTTP Parameter Pollution protection
+  app.use(hpp());
   app.use(morgan(isDevelopment ? 'dev' : 'combined', { stream }));
 
-  // Static Uploads Folder
-  app.use('/uploads', express.static(path.resolve(__dirname, '../uploads')));
+  // Static Uploads Folder (Directly resolved from process.cwd() for cross-platform consistency)
+  app.use('/uploads', express.static(path.resolve(process.cwd(), 'uploads')));
 
   // Swagger Documentation
   app.use(
@@ -108,7 +107,7 @@ const createApp = (): Application => {
     });
   });
 
-  // Apply Redis-backed Rate Limiter to all API endpoints
+  // Apply Rate Limiter to all API endpoints
   app.use(env.API_PREFIX, apiLimiter);
 
   // Mount API Modules
