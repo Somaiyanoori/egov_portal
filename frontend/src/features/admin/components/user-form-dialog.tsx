@@ -289,7 +289,9 @@ export function UserFormDialog({
                   value={watch("departmentId") || ""}
                   onValueChange={(v) => setValue("departmentId", v)}
                 >
-                  <SelectTrigger error={!!errors.departmentId}>
+                  <SelectTrigger
+                    className={errors.departmentId ? "border-red-500" : ""}
+                  >
                     <SelectValue placeholder={t("users.selectDepartment")} />
                   </SelectTrigger>
                   <SelectContent>

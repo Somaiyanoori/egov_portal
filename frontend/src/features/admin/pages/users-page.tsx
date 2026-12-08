@@ -37,7 +37,7 @@ export function UsersPage() {
 
   useEffect(() => {
     return () => {
-      debouncedSearch.cancel?.();
+      (debouncedSearch as { cancel?: () => void }).cancel?.();
     };
   }, [debouncedSearch]);
 

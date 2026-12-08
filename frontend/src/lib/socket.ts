@@ -28,7 +28,7 @@ class SocketClient {
     });
 
     this.socket.on("connect", () => {
-      if (process.env.NODE_ENV === "development") {
+      if (import.meta.env.DEV) {
         console.log(
           "[Socket] Connected successfully with ID:",
           this.socket?.id,
@@ -37,13 +37,13 @@ class SocketClient {
     });
 
     this.socket.on("disconnect", (reason) => {
-      if (process.env.NODE_ENV === "development") {
+      if (import.meta.env.DEV) {
         console.log("[Socket] Disconnected:", reason);
       }
     });
 
     this.socket.on("connect_error", (err) => {
-      if (process.env.NODE_ENV === "development") {
+      if (import.meta.env.DEV) {
         console.warn("[Socket] Connection error:", err.message);
       }
     });
