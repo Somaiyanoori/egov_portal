@@ -9,23 +9,24 @@
   ],
   "headers": [
     {
-      "source": "/(.*)",
+      "source": "/favicon.svg",
       "headers": [
         {
-          "key": "X-Content-Type-Options",
-          "value": "nosniff"
+          "key": "Content-Type",
+          "value": "image/svg+xml"
         },
         {
-          "key": "X-Frame-Options",
-          "value": "DENY"
-        },
+          "key": "Cache-Control",
+          "value": "public, max-age=86400, must-revalidate"
+        }
+      ]
+    },
+    {
+      "source": "/site.webmanifest",
+      "headers": [
         {
-          "key": "X-XSS-Protection",
-          "value": "1; mode=block"
-        },
-        {
-          "key": "Referrer-Policy",
-          "value": "strict-origin-when-cross-origin"
+          "key": "Content-Type",
+          "value": "application/manifest+json"
         }
       ]
     },

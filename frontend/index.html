@@ -1,19 +1,34 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" dir="ltr">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <link rel="alternate icon" type="image/x-icon" href="/favicon.ico" />
-    <link rel="manifest" href="/site.webmanifest" />
-
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=5.0"
+    />
+    <title>E-Government Citizen Services Portal</title>
     <meta
       name="description"
-      content="E-Government Citizen Services Portal - Access government services online"
+      content="Official E-Government Citizen Services and Public Administration Portal"
     />
-    <title>E-Gov Portal | Modern Government Services</title>
+
+    <!-- Vector SVG Favicon (Modern Browsers) -->
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2" />
+
+    <!-- Fallback / Apple Touch Icon -->
+    <link rel="apple-touch-icon" href="/favicon.svg?v=2" />
+
+    <!-- PWA Web Manifest -->
+    <link rel="manifest" href="/site.webmanifest" />
+
+    <!-- Theme Color for Browser Header -->
+    <meta name="theme-color" content="#4f46e5" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   </head>
-  <body>
+  <body
+    class="min-h-screen bg-[color:var(--background)] text-[color:var(--foreground)] antialiased selection:bg-brand-500 selection:text-white"
+  >
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
