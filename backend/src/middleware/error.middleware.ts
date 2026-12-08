@@ -20,10 +20,10 @@ export const errorHandler = (
   _next: NextFunction,
 ): void => {
   let statusCode = 500;
-  let message = 'Internal Server Error';
+  let message = 'An unexpected server error occurred.';
   let errors: unknown = undefined;
 
-  // Log the error
+  // Log error securely with automatic credential redaction
   logger.error({
     message: err.message,
     stack: err.stack,
@@ -34,13 +34,13 @@ export const errorHandler = (
     requestId: req.requestId,
   });
 
-  // Handle AppError
+  // 1. Custom Application Error
   if (err instanceof AppError) {
     statusCode = err.statusCode;
     message = err.message;
     errors = err.errors;
   }
-  // Handle Zod validation errors
+  // 2. Schema Validation Errors (Zod)
   else if (err instanceof ZodError) {
     statusCode = 422;
     message = 'Validation failed';
@@ -49,47 +49,47 @@ export const errorHandler = (
       message: e.message,
     }));
   }
-  // Handle Prisma errors
+  // 3. Database Constraints (Prisma)
   else if (err instanceof Prisma.PrismaClientKnownRequestError) {
     switch (err.code) {
       case 'P2002': {
         statusCode = 409;
         const field = (err.meta?.target as string[])?.[0] || 'field';
-        message = `A record with this ${field} already exists`;
+        message = `A record with this ${field} already exists.`;
         break;
       }
       case 'P2025':
         statusCode = 404;
-        message = 'Record not found';
+        message = 'Requested record was not found.';
         break;
       case 'P2003':
         statusCode = 400;
-        message = 'Foreign key constraint failed';
+        message = 'Referenced entity does not exist.';
         break;
       case 'P2014':
         statusCode = 400;
-        message = 'Invalid ID provided';
+        message = 'Invalid relation reference provided.';
         break;
       default:
         statusCode = 500;
-        message = 'Database error';
+        message = isDevelopment ? `Database error: ${err.message}` : 'Database error occurred.';
     }
   }
-  // Handle Prisma validation errors
+  // 4. Prisma Validation Errors
   else if (err instanceof Prisma.PrismaClientValidationError) {
     statusCode = 400;
-    message = 'Invalid data provided';
+    message = 'Invalid query parameters provided.';
   }
-  // Handle other known errors
+  // 5. JWT Auth Errors
   else if (err.name === 'JsonWebTokenError') {
     statusCode = 401;
-    message = 'Invalid token';
+    message = 'Session token is invalid.';
   } else if (err.name === 'TokenExpiredError') {
     statusCode = 401;
-    message = 'Token expired';
+    message = 'Session has expired. Please sign in again.';
   } else if (err.name === 'SyntaxError' && 'body' in err) {
     statusCode = 400;
-    message = 'Invalid JSON payload';
+    message = 'Malformed JSON payload.';
   }
 
   const response: ErrorResponse = {
@@ -105,7 +105,7 @@ export const errorHandler = (
     response.requestId = req.requestId;
   }
 
-  // Include stack trace in development
+  // Include stack traces ONLY in local development
   if (isDevelopment && err.stack) {
     response.stack = err.stack;
   }

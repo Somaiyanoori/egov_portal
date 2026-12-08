@@ -14,7 +14,7 @@ import { swaggerSpec } from './config/swagger.js';
 import { errorHandler } from './middleware/error.middleware.js';
 import { notFoundHandler } from './middleware/notFound.middleware.js';
 import { requestId } from './middleware/requestLogger.middleware.js';
-import { apiLimiter } from './middleware/rateLimit.middleware.js';
+import { apiLimiter, authLimiter, uploadLimiter } from './middleware/rateLimit.middleware.js';
 
 // Route imports
 import authRoutes from './modules/auth/auth.routes.js';
@@ -33,19 +33,29 @@ const __dirname = path.dirname(__filename);
 const createApp = (): Application => {
   const app = express();
 
+  // 1. Disable server signature
+  app.disable('x-powered-by');
+
   app.set('trust proxy', 1);
   app.use(requestId);
 
-  // Security Headers: allow cross-origin resource sharing for uploaded static files
+  // 2. Production Security Headers (HSTS, Anti-Sniff, Anti-Clickjacking)
   app.use(
     helmet({
       contentSecurityPolicy: isDevelopment ? false : undefined,
       crossOriginEmbedderPolicy: false,
       crossOriginResourcePolicy: { policy: 'cross-origin' },
+      hsts: {
+        maxAge: 31536000, // 1 Year
+        includeSubDomains: true,
+        preload: true,
+      },
+      frameguard: { action: 'deny' },
+      noSniff: true,
     }),
   );
 
-  // Strict CORS Configuration
+  // 3. Strict CORS Origin Filtering
   const allowedOrigins = env.CORS_ORIGIN.split(',').map((o) => o.trim());
   app.use(
     cors({
@@ -70,17 +80,26 @@ const createApp = (): Application => {
     }),
   );
 
-  app.use(express.json({ limit: '10mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+  // 4. Payload Size Clamps (2MB max for JSON to prevent memory exhaustion DoS)
+  app.use(express.json({ limit: '2mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '2mb' }));
   app.use(cookieParser(env.COOKIE_SECRET));
   app.use(compression());
   app.use(hpp());
   app.use(morgan(isDevelopment ? 'dev' : 'combined', { stream }));
 
-  // Static Uploads Folder (Directly resolved from process.cwd() for cross-platform consistency)
-  app.use('/uploads', express.static(path.resolve(process.cwd(), 'uploads')));
+  // 5. Static Uploads Folder with strict header protection
+  app.use(
+    '/uploads',
+    express.static(path.resolve(process.cwd(), 'uploads'), {
+      dotfiles: 'deny',
+      setHeaders: (res) => {
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+      },
+    }),
+  );
 
-  // Swagger Documentation
+  // 6. Swagger Documentation
   app.use(
     '/api/docs',
     swaggerUi.serve,
@@ -107,10 +126,14 @@ const createApp = (): Application => {
     });
   });
 
-  // Apply Rate Limiter to all API endpoints
+  // 7. Mount Targeted Rate Limiters
+  app.use(`${env.API_PREFIX}/auth/login`, authLimiter);
+  app.use(`${env.API_PREFIX}/auth/register`, authLimiter);
+  app.use(`${env.API_PREFIX}/auth/forgot-password`, authLimiter);
+  app.use(`${env.API_PREFIX}/documents`, uploadLimiter);
   app.use(env.API_PREFIX, apiLimiter);
 
-  // Mount API Modules
+  // 8. Mount API Modules
   app.use(`${env.API_PREFIX}/health`, healthRoutes);
   app.use(`${env.API_PREFIX}/auth`, authRoutes);
   app.use(`${env.API_PREFIX}/users`, usersRoutes);
